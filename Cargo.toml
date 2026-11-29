@@ -1,0 +1,16 @@
+[package]
+name = "matrix-native-dev"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11" }
+sourceview5 = "0.11"
+libspelling = "0.5"
+
+[dev-dependencies]
+matrix-sdk = { version = "0.20", features = ["sqlite", "e2e-encryption", "experimental-search"] }
+matrix-sdk-ui = "0.20"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+futures-util = "0.3"

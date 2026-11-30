@@ -1,0 +1,213 @@
+use crate::{actions, backend::Failure};
+use gtk::{gdk, gio, glib, prelude::*};
+use matrix_sdk::{
+    Room,
+    media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings},
+    ruma::events::room::{MediaSource, message::MessageType},
+};
+use matrix_sdk_ui::timeline::TimelineItem;
+use std::{io::Cursor, sync::Arc};
+use tokio::{runtime::Runtime, sync::Semaphore};
+
+struct Row {
+    item: Arc<TimelineItem>,
+    room: Room,
+}
+fn decode(data: Vec<u8>, edge: u32) -> Result<image::RgbaImage, Failure> {
+    if data.len() > 32 * 1024 * 1024 {
+        return Err("Image exceeds size limit".into());
+    }
+    let reader = || image::ImageReader::new(Cursor::new(&data)).with_guessed_format();
+    let (w, h) = reader()?.into_dimensions()?;
+    if u64::from(w) * u64::from(h) > 16_000_000 {
+        return Err("Image exceeds pixel limit".into());
+    }
+    let mut reader = reader()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(100 * 1024 * 1024);
+    reader.limits(limits);
+    Ok(reader.decode()?.thumbnail(edge, edge).to_rgba8())
+}
+fn texture(pixels: image::RgbaImage) -> gdk::MemoryTexture {
+    let (w, h) = pixels.dimensions();
+    gdk::MemoryTexture::new(
+        w as i32,
+        h as i32,
+        gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_owned(pixels.into_raw()),
+        w as usize * 4,
+    )
+}
+pub fn new(runtime: Arc<Runtime>) -> (gtk::ListView, gio::ListStore) {
+    let model = gio::ListStore::new::<glib::BoxedAnyObject>();
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, obj| {
+        let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        row.append(
+            &gtk::Label::builder()
+                .wrap(true)
+                .xalign(0.)
+                .selectable(true)
+                .build(),
+        );
+        row.append(
+            &gtk::Picture::builder()
+                .content_fit(gtk::ContentFit::Contain)
+                .halign(gtk::Align::Start)
+                .build(),
+        );
+        item.set_child(Some(&row));
+    });
+    let downloads = Arc::new(Semaphore::new(3));
+    factory.connect_bind(move |_, obj| {
+        let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
+        let object = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
+        let row = object.borrow::<Row>();
+        let event = row.item.as_event().unwrap();
+        let widget = item.child().unwrap();
+        let label = widget.first_child().and_downcast::<gtk::Label>().unwrap();
+        label.set_markup(&actions::render(event));
+        let picture = widget.last_child().and_downcast::<gtk::Picture>().unwrap();
+        picture.set_paintable(gdk::Paintable::NONE);
+        picture.set_visible(false);
+        let Some(MessageType::Image(img)) = event.content().as_message().map(|m| m.msgtype())
+        else {
+            return;
+        };
+        let info = img.info.as_ref();
+        let src = info
+            .and_then(|i| i.thumbnail_source.clone())
+            .unwrap_or_else(|| img.source.clone());
+        if matches!(&src, MediaSource::Encrypted(_))
+            && info
+                .and_then(|i| i.size)
+                .is_none_or(|s| u64::from(s) > 32 * 1024 * 1024)
+        {
+            return;
+        }
+        let client = row.room.client();
+        let task_runtime = runtime.clone();
+        let downloads = downloads.clone();
+        glib::spawn_future_local(glib::clone!(
+            #[weak]
+            item,
+            #[weak]
+            picture,
+            #[strong]
+            object,
+            async move {
+                let Ok(permit) = downloads.acquire_owned().await else {
+                    return;
+                };
+                if item.item().as_ref() != Some(object.upcast_ref()) {
+                    return;
+                }
+                let task = task_runtime.spawn(async move {
+                    let request = MediaRequestParameters {
+                        source: src,
+                        format: MediaFormat::Thumbnail(MediaThumbnailSettings::new(
+                            256u32.into(),
+                            256u32.into(),
+                        )),
+                    };
+                    let bytes = crate::media::download(&client, &request).await?;
+                    tokio::task::spawn_blocking(move || decode(bytes, 256)).await?
+                });
+                let result = task.await;
+                drop(permit);
+                if item.item().as_ref() != Some(object.upcast_ref()) {
+                    return;
+                }
+                if let Ok(Ok(pixels)) = result {
+                    picture.set_paintable(Some(&texture(pixels)));
+                    picture.set_visible(true);
+                }
+            }
+        ));
+    });
+    (
+        gtk::ListView::new(
+            Some({
+                let selection = gtk::SingleSelection::new(Some(model.clone()));
+                selection.set_autoselect(false);
+                selection.set_can_unselect(true);
+                selection
+            }),
+            Some(factory),
+        ),
+        model,
+    )
+}
+
+pub fn update(
+    model: &gio::ListStore,
+    old: &[Arc<TimelineItem>],
+    next: &[Arc<TimelineItem>],
+    room: &Room,
+) {
+    let start = old
+        .iter()
+        .zip(next)
+        .take_while(|(a, b)| Arc::ptr_eq(a, b))
+        .count();
+    let tail = old[start..]
+        .iter()
+        .rev()
+        .zip(next[start..].iter().rev())
+        .take_while(|(a, b)| Arc::ptr_eq(a, b))
+        .count();
+    let added: Vec<_> = next[start..next.len() - tail]
+        .iter()
+        .map(|item| {
+            glib::BoxedAnyObject::new(Row {
+                item: item.clone(),
+                room: room.clone(),
+            })
+        })
+        .collect();
+    if old.len() - start - tail > 0 || !added.is_empty() {
+        model.splice(start as u32, (old.len() - start - tail) as u32, &added);
+    }
+}
+pub async fn view_image(
+    room: Room,
+    source: MediaSource,
+    runtime: Arc<Runtime>,
+    window: &gtk::Window,
+) -> Result<(), Failure> {
+    let pixels = runtime
+        .spawn(async move {
+            let data = crate::media::download(
+                &room.client(),
+                &MediaRequestParameters {
+                    source,
+                    format: MediaFormat::File,
+                },
+            )
+            .await?;
+            tokio::task::spawn_blocking(move || decode(data, 4096)).await?
+        })
+        .await??;
+    let picture = gtk::Picture::for_paintable(&texture(pixels));
+    let win = gtk::Window::builder()
+        .title("Image")
+        .transient_for(window)
+        .default_width(800)
+        .default_height(600)
+        .child(&picture)
+        .build();
+    win.present();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn corrupt_image() {
+        assert!(decode(vec![1, 2, 3], 256).is_err());
+    }
+}

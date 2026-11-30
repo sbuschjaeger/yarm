@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Matrix (Development)
+Exec=matrix-native-dev
+DBusActivatable=true
+Icon=org.example.MatrixNativeDev
+Categories=Network;InstantMessaging;
+StartupNotify=true

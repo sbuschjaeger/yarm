@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.example.MatrixNativeDev
+Exec=/usr/bin/env matrix-native-dev --gapplication-service

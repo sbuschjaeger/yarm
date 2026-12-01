@@ -1,6 +1,7 @@
 #![recursion_limit = "512"]
 mod accounts;
 mod actions;
+mod avatars;
 mod backend;
 mod desktop;
 mod editor;
@@ -20,8 +21,11 @@ use matrix_sdk_ui::timeline::Timeline;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
 use tokio::{runtime::Runtime, task::JoinHandle};
 
+type SelectSidebarRoom = Rc<dyn Fn(&Room)>;
+
 #[derive(Default)]
 struct State {
+    select_sidebar_room: Option<SelectSidebarRoom>,
     silenced: std::collections::BTreeSet<String>,
     sliding: BTreeMap<String, Arc<matrix_sdk_ui::room_list_service::RoomListService>>,
     accounts: BTreeMap<String, (session::Account, Option<JoinHandle<()>>)>,
@@ -54,12 +58,59 @@ fn main() -> glib::ExitCode {
 }
 
 fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
+    adw::init().expect("GNOME UI initialization");
     libspelling::init();
+    gtk::gio::resources_register_include!("icons.gresource").expect("Embedded app icon");
+    gtk::IconTheme::for_display(&gtk::gdk::Display::default().unwrap())
+        .add_resource_path("/org/example/MatrixNativeDev/icons");
+    gtk::Window::set_default_icon_name("org.example.MatrixNativeDev");
+    let css = gtk::CssProvider::new();
+    css.load_from_string(include_str!("../data/style.css"));
+    gtk::style_context_add_provider_for_display(
+        &gtk::gdk::Display::default().unwrap(),
+        &css,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
     let state = Rc::new(RefCell::new(State::default()));
     let (tx, mut rx) = futures_channel::mpsc::channel(32);
     runtime.spawn(session::resume(tx.clone()));
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    let login = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let settings = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    settings.set_margin_top(18);
+    settings.set_margin_bottom(18);
+    settings.set_margin_start(20);
+    settings.set_margin_end(20);
+    let pref_pages = gtk::Stack::new();
+    pref_pages.set_vhomogeneous(false);
+    let writing = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    let desktop_options = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    for page in [&writing, &desktop_options] {
+        page.set_margin_top(18);
+        page.set_margin_start(20);
+        page.set_margin_end(20);
+    }
+    for (id, title, child) in [
+        ("accounts", "Accounts", &settings),
+        ("composer", "Composer", &writing),
+        ("desktop", "Desktop", &desktop_options),
+    ] {
+        pref_pages.add_titled(
+            &gtk::ScrolledWindow::builder().child(child).build(),
+            Some(id),
+            title,
+        );
+    }
+    let prefs_body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let switch_pages = gtk::StackSwitcher::builder()
+        .stack(&pref_pages)
+        .halign(gtk::Align::Center)
+        .margin_top(10)
+        .margin_bottom(8)
+        .build();
+    prefs_body.append(&switch_pages);
+    pref_pages.set_vexpand(true);
+    prefs_body.append(&pref_pages);
+    let login = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let server = gtk::Entry::builder()
         .placeholder_text("Homeserver URL")
         .build();
@@ -82,24 +133,64 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     login.append(&browser);
     login.append(&remember);
     login.append(&sign);
-    let find = gtk::Button::with_label("Search · Ctrl+K");
+    let find = gtk::Button::builder()
+        .icon_name("system-search-symbolic")
+        .tooltip_text("Find rooms and messages (Ctrl+K)")
+        .build();
     find.set_action_name(Some("win.search"));
     let login_details = gtk::Expander::builder()
         .label("Add account")
         .child(&login)
         .expanded(true)
         .build();
-    root.append(&login_details);
+    settings.append(&login_details);
     let status = gtk::Label::new(None);
     status.set_widget_name("connection-status");
     let pane = gtk::Paned::new(gtk::Orientation::Horizontal);
     let conversation = gtk::Box::new(gtk::Orientation::Vertical, 6);
     let heading = gtk::Label::builder().xalign(0.).build();
     heading.add_css_class("title-3");
-    conversation.append(&heading);
-    let older = gtk::Button::with_label("Load earlier messages");
-    conversation.append(&older);
-    let (list, model) = timeline_view::new(runtime.clone());
+    heading.set_text("Matrix");
+    let subtitle = gtk::Label::builder()
+        .label("Choose a room")
+        .xalign(0.)
+        .build();
+    subtitle.add_css_class("dim-label");
+    subtitle.add_css_class("caption");
+    let room_avatar = adw::Avatar::new(34, Some("Matrix"), true);
+    let titles = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    titles.append(&heading);
+    let security_line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let lock = gtk::Image::from_icon_name("changes-prevent-symbolic");
+    lock.set_pixel_size(12);
+    lock.set_tooltip_text(Some("End-to-end encrypted"));
+    lock.set_visible(false);
+    security_line.append(&lock);
+    security_line.append(&subtitle);
+    titles.append(&security_line);
+    let room_header = gtk::HeaderBar::new();
+    room_header.set_show_title_buttons(true);
+    room_header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+    room_header.pack_start(&room_avatar);
+    room_header.pack_start(&titles);
+    room_header.pack_end(&find);
+    let room_info = gtk::Label::builder()
+        .selectable(true)
+        .wrap(true)
+        .max_width_chars(40)
+        .xalign(0.)
+        .build();
+    let info_pop = gtk::Popover::builder().child(&room_info).build();
+    let info = gtk::MenuButton::builder()
+        .icon_name("dialog-information-symbolic")
+        .tooltip_text("Room details")
+        .popover(&info_pop)
+        .build();
+    info.set_visible(false);
+    room_header.pack_end(&info);
+
+    let avatars = avatars::Avatars::new(runtime.clone());
+    let (list, model) = timeline_view::new(runtime.clone(), avatars.clone());
     list.set_widget_name("timeline");
     list.update_property(&[gtk::accessible::Property::Label("Room messages")]);
     let scroll = gtk::ScrolledWindow::builder()
@@ -107,7 +198,22 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         .child(&list)
         .build();
     let adjustment = scroll.vadjustment();
-    conversation.append(&scroll);
+    let content_stack = gtk::Stack::new();
+    let welcome = adw::StatusPage::builder()
+        .icon_name("org.example.MatrixNativeDev")
+        .title("Your conversations")
+        .description("Add a Matrix account to get started.")
+        .build();
+    let onboarding = gtk::Button::with_label("Add account");
+    onboarding.set_action_name(Some("win.preferences"));
+    onboarding.add_css_class("suggested-action");
+    onboarding.add_css_class("pill");
+    onboarding.set_halign(gtk::Align::Center);
+    welcome.set_child(Some(&onboarding));
+    content_stack.add_named(&welcome, Some("welcome"));
+    content_stack.add_named(&scroll, Some("room"));
+    content_stack.set_vexpand(true);
+    conversation.append(&content_stack);
     let buffer = sourceview5::Buffer::new(None);
     let composer = sourceview5::View::with_buffer(&buffer);
     composer.set_widget_name("composer");
@@ -119,20 +225,69 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     composer.insert_action_group("spelling", Some(&spelling));
     composer.set_extra_menu(Some(&spelling.menu_model()));
     spelling.set_enabled(true);
-    conversation.append(
+    let compose_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    compose_row.set_widget_name("compose-row");
+    compose_row.set_margin_start(12);
+    compose_row.set_margin_end(12);
+    compose_row.set_margin_bottom(12);
+    compose_row.add_css_class("card");
+    compose_row.set_visible(false);
+    composer.set_top_margin(10);
+    composer.set_bottom_margin(10);
+    let compose_overlay = gtk::Overlay::new();
+    let placeholder = gtk::Label::builder()
+        .label("Message…")
+        .halign(gtk::Align::Start)
+        .can_target(false)
+        .build();
+    placeholder.add_css_class("dim-label");
+    compose_overlay.set_child(Some(&composer));
+    compose_overlay.add_overlay(&placeholder);
+    buffer.connect_changed(glib::clone!(
+        #[strong]
+        placeholder,
+        move |b| placeholder.set_visible(b.char_count() == 0)
+    ));
+    compose_row.append(
         &gtk::ScrolledWindow::builder()
-            .min_content_height(72)
-            .child(&composer)
+            .hexpand(true)
+            .propagate_natural_height(true)
+            .max_content_height(140)
+            .min_content_height(42)
+            .child(&compose_overlay)
             .build(),
     );
-    let send = gtk::Button::with_label("Send");
-    grammar::install(&buffer, &conversation, runtime.clone());
-    editor::configure(&composer, &buffer, &send, &conversation);
+    let send = gtk::Button::builder()
+        .icon_name("mail-send-symbolic")
+        .tooltip_text("Send message")
+        .valign(gtk::Align::Center)
+        .build();
+    send.add_css_class("circular");
+    send.add_css_class("suggested-action");
+    let picker = gtk::EmojiChooser::new();
+    picker.connect_emoji_picked(glib::clone!(
+        #[strong]
+        buffer,
+        move |_, emoji| buffer.insert_at_cursor(emoji)
+    ));
+    let emoji = gtk::MenuButton::builder()
+        .icon_name("face-smile-symbolic")
+        .tooltip_text("Choose emoji")
+        .popover(&picker)
+        .valign(gtk::Align::Center)
+        .build();
+    emoji.add_css_class("flat");
+    compose_row.append(&emoji);
+    grammar::install(&buffer, &writing, runtime.clone());
+    editor::configure(&composer, &buffer, &send, &writing, &conversation);
     send.set_widget_name("send-message");
-    conversation.append(&send);
+    compose_row.append(&send);
+    conversation.append(&compose_row);
     pane.set_end_child(Some(&conversation));
     root.append(&pane);
-    root.append(&status);
+    settings.append(&status);
+    status.set_wrap(true);
+    let cancel_login = Rc::new(RefCell::new(None::<tokio::sync::oneshot::Sender<()>>));
     sign.connect_clicked(glib::clone!(
         #[strong]
         runtime,
@@ -141,6 +296,16 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         #[strong]
         status,
         move |button| {
+            if let Some(cancel) = cancel_login.borrow_mut().take() {
+                let _ = cancel.send(());
+                button.set_sensitive(false);
+                return;
+            }
+            let receiver = browser.is_active().then(|| {
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                *cancel_login.borrow_mut() = Some(sender);
+                receiver
+            });
             let (url, name, pass) = (
                 server.text().to_string(),
                 user.text().to_string(),
@@ -152,9 +317,13 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                 pass,
                 remember.is_active(),
                 browser.is_active(),
+                receiver,
             ));
             password.set_text("");
-            button.set_sensitive(false);
+            button.set_sensitive(browser.is_active());
+            if browser.is_active() {
+                button.set_label("Cancel sign-in");
+            }
             status.set_text("Signing in…");
             glib::spawn_future_local(glib::clone!(
                 #[strong]
@@ -163,8 +332,13 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                 status,
                 #[strong]
                 button,
+                #[strong]
+                cancel_login,
                 async move {
-                    match task.await {
+                    let result = task.await;
+                    cancel_login.borrow_mut().take();
+                    button.set_label("Sign in");
+                    match result {
                         Ok(Ok(client)) => {
                             status.set_text("Synchronizing…");
                             let mut tx = tx;
@@ -183,21 +357,34 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             ));
         }
     ));
-    older.connect_clicked(glib::clone!(
+    let loading_older = Rc::new(std::cell::Cell::new(false));
+    scroll.connect_edge_reached(glib::clone!(
         #[strong]
         state,
         #[strong]
         runtime,
         #[strong]
         tx,
-        move |_| {
+        move |_, edge| {
+            if edge != gtk::PositionType::Top || loading_older.get() {
+                return;
+            }
             if let Some(t) = state.borrow().timeline.clone() {
+                loading_older.set(true);
                 let mut tx = tx.clone();
-                runtime.spawn(async move {
+                let task = runtime.spawn(async move {
                     if let Err(e) = t.paginate_backwards(30).await {
                         let _ = tx.send(Update::Status(e.to_string())).await;
                     }
                 });
+                glib::spawn_future_local(glib::clone!(
+                    #[strong]
+                    loading_older,
+                    async move {
+                        let _ = task.await;
+                        loading_older.set(false);
+                    }
+                ));
             }
         }
     ));
@@ -292,9 +479,51 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         tx,
         #[strong]
         latest,
+        #[strong]
+        avatars,
+        #[strong]
+        compose_row,
+        #[strong]
+        content_stack,
         move |room: Room, target: Option<backend::Focus>| {
             let account = room.client().user_id().unwrap().to_string();
-            heading.set_text(&format!("{} · {}", backend::room_name(&room), account));
+            content_stack.set_visible_child_name("room");
+            compose_row.set_visible(true);
+            let title = backend::room_name(&room);
+            heading.set_text(&title);
+            room_avatar.set_text(Some(&title));
+            let weak_state = Rc::downgrade(&state);
+            let room_id = room.room_id().to_owned();
+            let owner = account.clone();
+            avatars.bind(&room_avatar, room.client(), room.avatar_url(), move || {
+                weak_state.upgrade().is_some_and(|s| {
+                    s.borrow()
+                        .selected
+                        .as_ref()
+                        .is_some_and(|(a, r)| *a == owner && r.room_id() == room_id)
+                })
+            });
+            let security = room.encryption_state();
+            lock.set_visible(security.is_encrypted());
+            let protection = if security.is_encrypted() {
+                "End-to-end encrypted"
+            } else if security.is_unknown() {
+                "Encryption status pending"
+            } else {
+                "Unencrypted room"
+            };
+            subtitle.set_text(room.client().user_id().unwrap().server_name().as_str());
+            subtitle.set_tooltip_text(Some(&account));
+            info.set_visible(true);
+            room_info.set_text(&format!(
+                "{}\n{}\n{}\n{}{}",
+                title,
+                room.room_id(),
+                account,
+                protection,
+                room.topic().map(|t| format!("\n\n{t}")).unwrap_or_default()
+            ));
+            placeholder.set_text(&format!("Message {title}…"));
             let mut s = state.borrow_mut();
             if let Some((a, r)) = s.selected.take() {
                 s.drafts.insert(
@@ -327,6 +556,9 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             model.remove_all();
             newer.set_visible(matches!(target, Some(backend::Focus::Event(_))));
             latest.set_visible(target.is_some());
+            if let Some(select) = &s.select_sidebar_room {
+                select(&room);
+            }
             s.selected = Some((account, room.clone()));
             if let Some(service) = s
                 .sliding
@@ -355,12 +587,14 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     ));
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&root));
+    let toast = adw::ToastOverlay::new();
+    toast.set_child(Some(&overlay));
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("Matrix")
         .default_width(960)
         .default_height(640)
-        .child(&overlay)
+        .child(&toast)
         .build();
     window.connect_visible_notify(glib::clone!(
         #[strong]
@@ -398,15 +632,33 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             }
         }
     ));
-    let header = gtk::HeaderBar::new();
-    header.pack_start(&find);
-    window.set_titlebar(Some(&header));
+    let titlebar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    window.set_titlebar(Some(&titlebar));
+    titlebar.set_visible(false);
+    conversation.prepend(&room_header);
+    let preferences = gtk::Window::builder()
+        .title("Preferences")
+        .transient_for(&window)
+        .modal(true)
+        .hide_on_close(true)
+        .default_width(470)
+        .default_height(570)
+        .child(&prefs_body)
+        .build();
+    let prefs_action = gtk::gio::SimpleAction::new("preferences", None);
+    prefs_action.connect_activate(glib::clone!(
+        #[strong]
+        preferences,
+        move |_, _| preferences.present()
+    ));
+    window.add_action(&prefs_action);
+
     let account_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let account_expander = gtk::Expander::builder()
         .label("Account settings")
         .child(&account_box)
         .build();
-    root.prepend(&account_expander);
+    settings.append(&account_expander);
     let refresh_accounts = accounts::install(
         &account_box,
         state.clone(),
@@ -416,7 +668,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     );
     let notify = desktop::install(
         &window,
-        &root,
+        &desktop_options,
         state.clone(),
         open.clone(),
         runtime.clone(),
@@ -430,16 +682,23 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         runtime.clone(),
         &status,
     );
-    let sidebar = sidebar::install(&pane, state.clone(), open.clone(), runtime.clone(), &status);
+    let sidebar = sidebar::install(
+        &pane,
+        state.clone(),
+        open.clone(),
+        runtime.clone(),
+        &status,
+        avatars.clone(),
+    );
     media::install(
         &window,
         &composer,
-        &conversation,
+        &compose_row,
         state.clone(),
         runtime.clone(),
         &status,
     );
-    search::install(
+    let dismiss_search = search::install(
         &window,
         &overlay,
         state.clone(),
@@ -467,6 +726,11 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                 }
                 Update::Account { account, restored } => {
                     login_details.set_expanded(false);
+                    onboarding.set_visible(false);
+                    welcome.set_description(Some(
+                        "Select a room in the sidebar or use Ctrl+K to search.",
+                    ));
+                    preferences.set_visible(false);
                     let name = account.name();
                     let rooms = account.client.joined_rooms();
                     let mut s = state.borrow_mut();
@@ -509,6 +773,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     (sidebar.refresh)();
                 }
                 Update::Paused(name, paused) => {
+                    dismiss_search();
                     let mut s = state.borrow_mut();
                     if let Some((account, task)) = s.accounts.get_mut(&name) {
                         if let Some(t) = task.take() {
@@ -553,6 +818,8 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     });
                 }
                 Update::Removed(name) => {
+                    avatars.forget(&name);
+                    dismiss_search();
                     let mut s = state.borrow_mut();
                     if let Some((_, Some(task))) = s.accounts.remove(&name) {
                         task.abort();
@@ -578,9 +845,21 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     (sidebar.forget)(&name);
                     refresh_accounts();
                     (sidebar.refresh)();
+                    let empty = state.borrow().accounts.is_empty();
+                    onboarding.set_visible(empty);
+                    if empty {
+                        welcome.set_description(Some("Add a Matrix account to get started."));
+                    }
+                    if state.borrow().selected.is_none() {
+                        content_stack.set_visible_child_name("welcome");
+                        compose_row.set_visible(false);
+                    }
                     status.set_text("Signed out");
                 }
-                Update::Status(msg) => status.set_text(&msg),
+                Update::Status(msg) => {
+                    status.set_text(&msg);
+                    toast.add_toast(adw::Toast::new(&msg));
+                }
                 Update::Timeline(g, t, lines) if g == state.borrow().generation => {
                     let mut s = state.borrow_mut();
                     let first = s.timeline.is_none();
@@ -686,6 +965,14 @@ mod gui_tests {
         {
             return Some(found);
         }
+        if let Some(pop) = root
+            .downcast_ref::<gtk::MenuButton>()
+            .and_then(|b| b.popover())
+            && let Some(child) = pop.child()
+            && let Some(found) = widget(&child, name)
+        {
+            return Some(found);
+        }
         let mut child = root.first_child();
         while let Some(w) = child {
             if let Some(hit) = widget(&w, name) {
@@ -719,12 +1006,50 @@ mod gui_tests {
             .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gtk::gio::Cancellable::NONE)?;
+        // Capture the normal GNotification wire format on the fixture's private bus.
+        let bus = app.dbus_connection().ok_or("No test session bus")?;
+        let interface = gtk::gio::DBusNodeInfo::for_xml(r#"<node><interface name="org.gtk.Notifications">
+            <method name="AddNotification"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/></method>
+            </interface></node>"#)?.lookup_interface("org.gtk.Notifications").unwrap();
+        let notices = Rc::new(RefCell::new(Vec::new()));
+        let captured = notices.clone();
+        let registration = bus
+            .register_object("/org/gtk/Notifications", &interface)
+            .method_call(move |_, _, _, _, _, params, reply| {
+                captured.borrow_mut().push(params);
+                reply.return_value(None);
+            })
+            .build()?;
+        let acquired = Rc::new(std::cell::Cell::new(false));
+        let ready = acquired.clone();
+        let owner = gtk::gio::bus_own_name_on_connection(
+            &bus,
+            "org.gtk.Notifications",
+            gtk::gio::BusNameOwnerFlags::NONE,
+            move |_, _| ready.set(true),
+            |_, _| {},
+        );
+        wait(|| acquired.get())?;
         build(&app, runtime.clone());
+        if env::var_os("MATRIX_TEST_DICTIONARY").is_some() {
+            let checker = libspelling::Checker::default();
+            checker.set_language("en_US");
+            assert!(checker.check_word("hello"));
+            assert!(!checker.check_word("helllo"));
+            assert!(!checker.list_corrections("helllo").is_empty());
+        }
         let win = app.windows()[0].clone();
         win.present();
         let root = win.upcast_ref();
-        let get =
-            |name: &str| widget(root, name).unwrap_or_else(|| panic!("Missing GTK control {name}"));
+        let get = |name: &str| {
+            widget(root, name)
+                .or_else(|| {
+                    gtk::Window::list_toplevels()
+                        .iter()
+                        .find_map(|w| widget(w, name))
+                })
+                .unwrap_or_else(|| panic!("Missing GTK control {name}"))
+        };
         get("homeserver")
             .downcast::<gtk::Entry>()
             .unwrap()
@@ -754,13 +1079,15 @@ mod gui_tests {
             .emit_clicked();
         let rooms = get("room-list").downcast::<gtk::ListView>().unwrap();
         let model = rooms.model().unwrap();
+        let fixture_name =
+            env::var("MATRIX_TEST_ROOM_NAME").unwrap_or_else(|_| "Fixture room".into());
         let row_for = |account: &str| {
             (0..model.n_items()).find(|&i| {
                 model
                     .item(i)
                     .and_downcast::<gtk::StringObject>()
                     .is_some_and(|v| {
-                        v.string().contains("Fixture room") && v.string().contains(account)
+                        v.string().contains(&fixture_name) && v.string().contains(account)
                     })
             })
         };
@@ -832,6 +1159,34 @@ mod gui_tests {
         if scale > 1 {
             wait(|| model.n_items() >= scale + 2)?;
         }
+        let switcher = get("account-switcher")
+            .downcast::<gtk::MenuButton>()
+            .unwrap();
+        switcher.popup();
+        let choices = switcher.popover().unwrap().child().unwrap();
+        let mut choice = choices.first_child();
+        while let Some(item) = choice {
+            if let Some(button) = item.downcast_ref::<gtk::Button>()
+                && button.label().as_deref() == Some("@peer:localhost")
+            {
+                button.emit_clicked();
+                break;
+            }
+            choice = item.next_sibling();
+        }
+        assert!(row_for("@probe:localhost").is_none());
+        assert!(row_for("@peer:localhost").is_some());
+        wait(|| switcher.popover().is_none())?;
+        switcher.popup();
+        switcher
+            .popover()
+            .unwrap()
+            .child()
+            .unwrap()
+            .first_child()
+            .and_downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
         let group_name = get("group-name").downcast::<gtk::Entry>().unwrap();
         group_name.set_text("Personal");
         get("group-create")
@@ -849,11 +1204,17 @@ mod gui_tests {
         rooms.emit_by_name::<()>("activate", &[&0u32]);
         assert!(row_for("@probe:localhost").is_none());
         assert!(row_for("@peer:localhost").is_some());
-        group_name.set_text("Research");
-        get("group-rename")
-            .downcast::<gtk::Button>()
+        let edit = get("group-inline-rename")
+            .downcast::<gtk::MenuButton>()
+            .unwrap();
+        let field = edit
+            .popover()
             .unwrap()
-            .emit_clicked();
+            .child()
+            .and_downcast::<gtk::Entry>()
+            .unwrap();
+        field.set_text("Research");
+        field.emit_activate();
         assert!(
             model
                 .item(0)
@@ -868,16 +1229,36 @@ mod gui_tests {
         let start = Instant::now();
         gtk::prelude::WidgetExt::activate_action(&win, "win.search", None)?;
         let entry = get("search-query").downcast::<gtk::Entry>().unwrap();
-        let results = get("search-results").downcast::<gtk::ListBox>().unwrap();
+        let results = get("search-results").downcast::<gtk::ListView>().unwrap();
+        let snapshot = |path: std::ffi::OsString| -> Result<(), backend::Failure> {
+            let paintable = gtk::WidgetPaintable::new(Some(&win));
+            let mut node = None;
+            wait(|| {
+                let snap = gtk::Snapshot::new();
+                paintable.snapshot(&snap, win.width() as f64, win.height() as f64);
+                node = snap.to_node();
+                node.is_some()
+            })?;
+            win.renderer()
+                .ok_or("Window renderer unavailable")?
+                .render_texture(node.unwrap(), None)
+                .save_to_png(path)?;
+            Ok(())
+        };
         wait(|| entry.is_mapped())?;
         eprintln!(
             "Quick switcher opened {:.1} ms",
             start.elapsed().as_secs_f64() * 1000.
         );
+        if let Some(path) = env::var_os("MATRIX_TEST_OVERLAY_SCREENSHOT") {
+            let frame = Instant::now();
+            wait(|| frame.elapsed() >= Duration::from_millis(300))?;
+            snapshot(path)?;
+        }
         entry.set_text("superseded");
         entry.set_text("feasibility");
         let start = Instant::now();
-        wait(|| results.first_child().is_some())?;
+        wait(|| results.model().unwrap().n_items() > 0)?;
         eprintln!(
             "Message search including debounce {:.1} ms",
             start.elapsed().as_secs_f64() * 1000.
@@ -887,7 +1268,7 @@ mod gui_tests {
             entry.set_text("");
             let start = Instant::now();
             entry.set_text("feasibility");
-            wait(|| results.first_child().is_some())?;
+            wait(|| results.model().unwrap().n_items() > 0)?;
             latencies.push(start.elapsed().as_secs_f64() * 1000.);
         }
         latencies.sort_by(f64::total_cmp);
@@ -895,8 +1276,7 @@ mod gui_tests {
             "Search with 200 ms debounce p50 {:.1} ms p95 {:.1} ms",
             latencies[9], latencies[18]
         );
-        let row = results.row_at_index(0).unwrap();
-        row.emit_activate();
+        results.emit_by_name::<()>("activate", &[&0u32]);
         wait(|| messages.model().unwrap().n_items() > 0)?;
         let target = (
             String::from("@probe:localhost"),
@@ -908,6 +1288,9 @@ mod gui_tests {
         wait(|| messages.model().unwrap().n_items() > 0)?;
         rooms.emit_by_name::<()>("activate", &[&row_for("@probe:localhost").unwrap()]);
         wait(|| messages.model().unwrap().n_items() > 0)?;
+        if let Some(path) = env::var_os("MATRIX_TEST_SCREENSHOT") {
+            snapshot(path)?;
+        }
         let memory = std::fs::read_to_string("/proc/self/smaps_rollup")?;
         eprintln!(
             "Sidebar rows {}; foreground {}",
@@ -965,6 +1348,7 @@ mod gui_tests {
                 env::var("MATRIX_TEST_PASSWORD")?,
                 false,
                 false,
+                None,
             )
             .await?;
             use matrix_sdk_ui::timeline::RoomExt;
@@ -997,6 +1381,43 @@ mod gui_tests {
             .await??;
             peer.remove().await
         })?;
+        wait(|| {
+            notices.borrow().iter().any(|note| {
+                note.child_value(1)
+                    .str()
+                    .is_some_and(|id| id.starts_with("@peer:localhost/"))
+            })
+        })?;
+        let received = notices.borrow();
+        let note = received
+            .iter()
+            .find(|n| {
+                n.child_value(1)
+                    .str()
+                    .is_some_and(|id| id.starts_with("@peer:localhost/"))
+            })
+            .unwrap();
+        let fields = glib::VariantDict::new(Some(&note.child_value(2)));
+        assert!(!fields.contains("body"));
+        assert_eq!(
+            fields.lookup::<String>("default-action")?.as_deref(),
+            Some("app.open-event")
+        );
+        let target = fields
+            .lookup::<(String, String, String)>("default-action-target")?
+            .ok_or("Missing notification target")?;
+        assert_eq!(target.0, "@peer:localhost");
+        assert_eq!(target.1, env::var("MATRIX_TEST_ROOM")?);
+        assert_eq!(
+            received
+                .iter()
+                .filter(|n| n.child_value(1) == note.child_value(1))
+                .count(),
+            1
+        );
+        drop(received);
+        gtk::gio::bus_unown_name(owner);
+        bus.unregister_object(registration)?;
         win.close();
         Ok(())
     }

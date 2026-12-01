@@ -9,4 +9,5 @@ mkdir -m 700 -p "$XDG_RUNTIME_DIR"
 control="$XDG_RUNTIME_DIR/keyring"
 mkdir -m 700 -p "$control"
 printf 'disposable-test' | gnome-keyring-daemon --unlock --components=secrets --control-directory="$control" >/dev/null
+export GNOTIFICATION_BACKEND=gtk
 exec "$@"

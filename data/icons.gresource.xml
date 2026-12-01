@@ -1,0 +1,5 @@
+<gresources>
+  <gresource prefix="/org/example/MatrixNativeDev/icons">
+    <file alias="scalable/apps/org.example.MatrixNativeDev.svg">org.example.MatrixNativeDev.svg</file>
+  </gresource>
+</gresources>

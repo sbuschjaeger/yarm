@@ -7,12 +7,57 @@ use matrix_sdk_ui::timeline::EventTimelineItem;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use tokio::runtime::Runtime;
 
+pub fn sender_name(event: &EventTimelineItem) -> &str {
+    if let matrix_sdk_ui::timeline::TimelineDetails::Ready(profile) = event.sender_profile()
+        && !profile.display_name_ambiguous
+        && let Some(name) = profile.display_name.as_deref()
+    {
+        return name;
+    }
+    event.sender().as_str()
+}
 pub fn render(event: &EventTimelineItem) -> String {
     let seconds = u64::from(event.timestamp().get()) / 1000;
     let time = glib::DateTime::from_unix_local(seconds as i64)
-        .and_then(|v| v.format("%Y-%m-%d %H:%M"))
+        .and_then(|v| v.format("%H:%M"))
         .map(|v| v.to_string())
         .unwrap_or_default();
+    use matrix_sdk_ui::timeline::{MembershipChange, TimelineItemContent};
+    let activity = match event.content() {
+        TimelineItemContent::OtherState(state) => Some(
+            match state.content().event_type().to_string().as_str() {
+                "m.room.create" => "created the room",
+                "m.room.name" => "set the room name",
+                "m.room.join_rules" => "updated the joining rules",
+                "m.room.power_levels" => "updated room permissions",
+                "m.room.history_visibility" => "updated history visibility",
+                "m.room.guest_access" => "updated guest access",
+                "m.room.encryption" => "enabled encryption",
+                "m.room.avatar" => "changed the room icon",
+                "m.room.topic" => "changed the topic",
+                _ => "updated the room settings",
+            }
+            .to_owned(),
+        ),
+        TimelineItemContent::ProfileChange(_) => Some("updated their profile".into()),
+        TimelineItemContent::MembershipChange(change) => Some(match change.change() {
+            Some(MembershipChange::Joined | MembershipChange::InvitationAccepted) => {
+                "joined the room".into()
+            }
+            Some(MembershipChange::Left) => "left the room".into(),
+            Some(MembershipChange::Invited) => format!("invited {}", change.user_id()),
+            _ => format!("updated membership for {}", change.user_id()),
+        }),
+        _ => None,
+    };
+    if let Some(activity) = activity {
+        return format!(
+            "<small>{} {}   {}</small>",
+            glib::markup_escape_text(sender_name(event)),
+            glib::markup_escape_text(&activity),
+            time
+        );
+    }
     let body = event
         .content()
         .as_message()
@@ -56,8 +101,8 @@ pub fn render(event: &EventTimelineItem) -> String {
         _ => "",
     };
     format!(
-        "<b>{}</b> · {}{}{}\n{}{}",
-        glib::markup_escape_text(event.sender().as_str()),
+        "<b>{}</b>   <small>{}{}{}</small>\n{}{}",
+        glib::markup_escape_text(sender_name(event)),
         time,
         edited,
         delivery,

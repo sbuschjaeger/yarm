@@ -47,44 +47,78 @@ pub(super) fn install(
     open: Open,
     runtime: Arc<Runtime>,
     status: &gtk::Label,
+    avatars: crate::avatars::Avatars,
 ) -> Sidebar {
     let side = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let filter = gtk::SearchEntry::builder()
-        .placeholder_text("Filter rooms")
+        .placeholder_text("Find a room")
         .build();
+    side.add_css_class("sidebar");
+    pane.set_position(285);
+    pane.set_resize_start_child(false);
+    pane.set_shrink_start_child(false);
+    let bar = gtk::HeaderBar::new();
+    bar.set_show_title_buttons(false);
+    bar.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+    let account_switch = gtk::MenuButton::builder()
+        .label("All accounts")
+        .tooltip_text("Switch account or server")
+        .build();
+    let account_face = adw::Avatar::new(26, None, true);
+    let account_title = gtk::Label::builder()
+        .label("All accounts")
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .max_width_chars(17)
+        .build();
+    account_title.add_css_class("heading");
+    let switch_label = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+    switch_label.append(&account_face);
+    switch_label.append(&account_title);
+    switch_label.append(&gtk::Image::from_icon_name("pan-down-symbolic"));
+    account_switch.set_child(Some(&switch_label));
+    account_switch.add_css_class("flat");
+    account_switch.set_widget_name("account-switcher");
+    let scope = Rc::new(RefCell::new(None::<String>));
+    bar.pack_start(&account_switch);
+    let tools = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    tools.set_margin_top(8);
+    tools.set_margin_bottom(8);
+    tools.set_margin_start(8);
+    tools.set_margin_end(8);
+    let pop = gtk::Popover::builder().child(&tools).build();
+    let menu = gtk::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .tooltip_text("Room list and preferences")
+        .popover(&pop)
+        .build();
+    bar.pack_end(&menu);
+    let prefs = gtk::Button::with_label("Preferences…");
+    prefs.set_action_name(Some("win.preferences"));
+    prefs.connect_clicked(glib::clone!(
+        #[weak]
+        pop,
+        move |_| pop.popdown()
+    ));
+    tools.append(&prefs);
+    side.append(&bar);
+    filter.set_margin_start(10);
+    filter.set_margin_end(10);
+    filter.set_margin_top(6);
+    filter.set_margin_bottom(6);
     side.append(&filter);
     let unread = gtk::CheckButton::with_label("Unread only");
-    side.append(&unread);
+    tools.append(&unread);
     let sort = gtk::DropDown::from_strings(&[
         "Manual order",
         "Recent activity",
         "Alphabetical",
         "Unread first",
     ]);
-    side.append(&sort);
+    tools.append(&sort);
     let model = gtk::StringList::new(&[]);
     let selection = gtk::SingleSelection::new(Some(model.clone()));
     selection.set_autoselect(false);
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, obj| {
-        let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
-        item.set_child(Some(
-            &gtk::Label::builder()
-                .xalign(0.0)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .build(),
-        ));
-    });
-    factory.connect_bind(|_, obj| {
-        let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
-        item.child().and_downcast::<gtk::Label>().unwrap().set_text(
-            &item
-                .item()
-                .and_downcast::<gtk::StringObject>()
-                .unwrap()
-                .string(),
-        );
-    });
     let list = gtk::ListView::new(Some(selection.clone()), Some(factory.clone()));
     list.set_widget_name("room-list");
     list.set_single_click_activate(true);
@@ -98,6 +132,17 @@ pub(super) fn install(
     pane.set_start_child(Some(&side));
     let layout = Rc::new(RefCell::new(Layout::default()));
     let rows = Rc::new(RefCell::new(Vec::new()));
+    state.borrow_mut().select_sidebar_room = Some(Rc::new(glib::clone!(
+        #[strong]
+        rows,
+        #[strong]
+        selection,
+        move |room: &Room| {
+            if let Some(i) = rows.borrow().iter().position(|row| matches!(row,Row::Room(r) if r.room_id() == room.room_id() && r.client().user_id()==room.client().user_id())) {
+            selection.set_selected(i as u32);
+        }
+        }
+    )));
     let refresh: Rc<dyn Fn()> = Rc::new(glib::clone!(
         #[strong]
         state,
@@ -111,8 +156,23 @@ pub(super) fn install(
         rows,
         #[strong]
         selection,
+        #[strong]
+        scope,
+        #[strong]
+        account_title,
+        #[strong]
+        account_face,
         move || {
             let mut state = state.borrow_mut();
+            if scope
+                .borrow()
+                .as_ref()
+                .is_some_and(|id| !state.accounts.contains_key(id))
+            {
+                scope.borrow_mut().take();
+                account_title.set_text("All accounts");
+                account_face.set_text(None);
+            }
             let layout = layout.borrow();
             state.groups = layout
                 .placements
@@ -124,6 +184,10 @@ pub(super) fn install(
                 .collect();
 
             let query = filter.text().to_lowercase();
+            let mut copies = BTreeMap::new();
+            for room in state.rooms.values().flatten() {
+                *copies.entry(room.room_id()).or_insert(0usize) += 1;
+            }
             let mut labels = Vec::new();
             let mut mapped = Vec::new();
             for (group, collapsed) in layout
@@ -146,7 +210,9 @@ pub(super) fn install(
                     .values()
                     .flatten()
                     .filter(|room| {
-                        layout.placement(room).0 == group
+                        scope.borrow().as_ref().is_none_or(|id| {
+                            room.client().user_id().is_some_and(|u| u.as_str() == id)
+                        }) && layout.placement(room).0 == group
                             && (!unread.is_active()
                                 || room.is_marked_unread()
                                 || room.num_unread_messages() > 0)
@@ -177,10 +243,10 @@ pub(super) fn install(
                         String::new()
                     };
                     labels.push(format!(
-                        "{}{}{}\n{}",
+                        "{}{}{}\n{}{}",
                         room_name(room),
                         badge,match room.cached_user_defined_notification_mode(){Some(matrix_sdk::notification_settings::RoomNotificationMode::Mute)=>" · muted",Some(matrix_sdk::notification_settings::RoomNotificationMode::MentionsAndKeywordsOnly)=>" · mentions only",_=>""},
-                        room.client().user_id().unwrap()
+                        room.client().user_id().unwrap(), if copies.get(room.room_id()).copied().unwrap_or(0)>1 && scope.borrow().is_none() {"\nshared"} else {""}
                     ));
                     mapped.push(Row::Room(room.clone()));
                 }
@@ -199,11 +265,27 @@ pub(super) fn install(
                     })
                 });
             *rows.borrow_mut() = mapped;
-            model.splice(
-                0,
-                model.n_items(),
-                &labels.iter().map(String::as_str).collect::<Vec<_>>(),
-            );
+            let previous = model.n_items() as usize;
+            let common = previous.min(labels.len());
+            let same = |i: usize, j: usize| {
+                model
+                    .string(i as u32)
+                    .is_some_and(|v| v.as_str() == labels[j])
+            };
+            let start = (0..common).take_while(|&i| same(i, i)).count();
+            let tail = (0..common - start)
+                .take_while(|&i| same(previous - i - 1, labels.len() - i - 1))
+                .count();
+            if start + tail != previous || start + tail != labels.len() {
+                model.splice(
+                    start as u32,
+                    (previous - start - tail) as u32,
+                    &labels[start..labels.len() - tail]
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                );
+            }
             if let Some(index) = selected {
                 selection.set_selected(index as u32);
             }
@@ -248,6 +330,216 @@ pub(super) fn install(
         move || {
             writes.send_replace(Some(layout.borrow().clone()));
             refresh();
+        }
+    ));
+    account_switch.set_create_popup_func(glib::clone!(
+        #[strong]
+        account_title,
+        #[strong]
+        account_face,
+        #[strong]
+        open,
+        #[strong]
+        state,
+        #[strong]
+        scope,
+        #[strong]
+        refresh,
+        move |button| {
+            let choices = gtk::Box::new(gtk::Orientation::Vertical, 3);
+            let pop = gtk::Popover::builder().child(&choices).build();
+            for account in
+                std::iter::once(None).chain(state.borrow().accounts.keys().cloned().map(Some))
+            {
+                let title = account.as_deref().unwrap_or("All accounts");
+                let item = gtk::Button::with_label(title);
+                item.add_css_class("flat");
+                choices.append(&item);
+                item.connect_clicked(glib::clone!(
+                    #[strong]
+                    account_title,
+                    #[strong]
+                    account_face,
+                    #[weak]
+                    button,
+                    #[strong]
+                    open,
+                    #[strong]
+                    state,
+                    #[strong]
+                    scope,
+                    #[strong]
+                    refresh,
+                    move |_| {
+                        *scope.borrow_mut() = account.clone();
+                        account_title.set_text(account.as_deref().unwrap_or("All accounts"));
+                        account_face.set_text(account.as_deref());
+                        button.popdown();
+                        refresh();
+                        if let Some(owner) = &account {
+                            let next = {
+                                let s = state.borrow();
+                                if s.selected
+                                    .as_ref()
+                                    .is_some_and(|(active, _)| active == owner)
+                                {
+                                    None
+                                } else {
+                                    s.rooms.get(owner).and_then(|rooms| {
+                                        s.recent
+                                            .iter()
+                                            .filter(|(a, _)| a == owner)
+                                            .find_map(|(_, id)| {
+                                                rooms.iter().find(|r| r.room_id().as_str() == id)
+                                            })
+                                            .or_else(|| rooms.first())
+                                            .cloned()
+                                    })
+                                }
+                            };
+                            if let Some(room) = next {
+                                open(room, None);
+                            }
+                        }
+                    }
+                ));
+            }
+            button.set_popover(Some(&pop));
+            pop.connect_closed(glib::clone!(
+                #[weak]
+                button,
+                move |_| {
+                    glib::idle_add_local_once(move || button.set_popover(gtk::Popover::NONE));
+                }
+            ));
+        }
+    ));
+    factory.connect_setup(|_, obj| {
+        let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 9);
+        line.set_margin_start(10);
+        line.set_margin_end(10);
+        line.set_margin_top(4);
+        line.set_margin_bottom(4);
+        let avatar = adw::Avatar::new(30, None, true);
+        line.append(&avatar);
+        let label = gtk::Label::builder()
+            .xalign(0.)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        line.append(&label);
+        let badge = gtk::Label::new(None);
+        badge.add_css_class("unread-count");
+        line.append(&badge);
+        let edit = gtk::MenuButton::builder()
+            .icon_name("document-edit-symbolic")
+            .tooltip_text("Rename group")
+            .build();
+        edit.add_css_class("flat");
+        line.append(&edit);
+        item.set_child(Some(&line));
+    });
+    factory.connect_bind(glib::clone!(
+        #[strong]
+        layout,
+        #[strong]
+        save,
+        #[strong]
+        rows,
+        move |_, obj| {
+            let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
+            let line = item.child().unwrap();
+            let avatar = line.first_child().and_downcast::<adw::Avatar>().unwrap();
+            let label = avatar.next_sibling().and_downcast::<gtk::Label>().unwrap();
+            let badge = label.next_sibling().and_downcast::<gtk::Label>().unwrap();
+            badge.set_visible(false);
+            let edit = line.last_child().and_downcast::<gtk::MenuButton>().unwrap();
+            let caption = item
+                .item()
+                .and_downcast::<gtk::StringObject>()
+                .unwrap()
+                .string();
+            label.set_text(&caption);
+            line.set_tooltip_text(None);
+            match rows.borrow().get(item.position() as usize) {
+                Some(Row::Room(room)) => {
+                    let name = room_name(room);
+                    avatar.set_text(Some(&name));
+                    let weak = item.downgrade();
+                    let expected = item.item().unwrap().downgrade();
+                    avatars.bind(&avatar, room.client(), room.avatar_url(), move || {
+                        weak.upgrade()
+                            .is_some_and(|i| i.item() == expected.upgrade())
+                    });
+                    avatar.set_visible(true);
+                    label.remove_css_class("heading");
+                    if caption.ends_with("\nshared") {
+                        label.set_markup(&format!(
+                            "{}\n<small>{}</small>",
+                            glib::markup_escape_text(&name),
+                            glib::markup_escape_text(room.client().user_id().unwrap().as_str())
+                        ));
+                    } else {
+                        label.set_text(&name);
+                    }
+                    let count = room.num_unread_messages();
+                    let mentions = room.num_unread_mentions();
+                    if count > 0 || mentions > 0 {
+                        badge.set_text(&if mentions > 0 {
+                            format!("@{mentions}")
+                        } else {
+                            count.to_string()
+                        });
+                        badge.set_visible(true);
+                    }
+                    line.set_tooltip_text(Some(&caption));
+                    edit.set_visible(false);
+                }
+                Some(Row::Header(group)) => {
+                    avatar.set_visible(false);
+                    edit.set_visible(!group.is_empty());
+                    label.add_css_class("heading");
+                    let old = group.clone();
+                    let input = gtk::Entry::builder()
+                        .text(&old)
+                        .placeholder_text("Group name")
+                        .build();
+                    input.set_widget_name("group-inline-name");
+                    edit.set_widget_name("group-inline-rename");
+                    let pop = gtk::Popover::builder().child(&input).build();
+                    edit.set_popover(Some(&pop));
+                    input.connect_activate(glib::clone!(
+                        #[strong]
+                        layout,
+                        #[strong]
+                        save,
+                        #[weak]
+                        pop,
+                        move |input| {
+                            let new = input.text().trim().to_string();
+                            let mut l = layout.borrow_mut();
+                            if new.is_empty() || l.groups.iter().any(|g| g.name == new) {
+                                return;
+                            }
+                            if let Some(g) = l.groups.iter_mut().find(|g| g.name == old) {
+                                g.name.clone_from(&new);
+                            }
+                            for rooms in l.placements.values_mut() {
+                                for (name, _) in rooms.values_mut() {
+                                    if *name == old {
+                                        name.clone_from(&new);
+                                    }
+                                }
+                            }
+                            drop(l);
+                            pop.popdown();
+                            save();
+                        }
+                    ));
+                }
+                None => {}
+            }
         }
     ));
     side.set_sensitive(false);
@@ -322,10 +614,10 @@ pub(super) fn install(
     ));
     let name = gtk::Entry::builder().placeholder_text("Group name").build();
     name.set_widget_name("group-name");
-    side.append(&name);
+    tools.append(&name);
     let add = gtk::Button::with_label("Create group");
     add.set_widget_name("group-create");
-    side.append(&add);
+    tools.append(&add);
     add.connect_clicked(glib::clone!(
         #[strong]
         layout,
@@ -346,7 +638,7 @@ pub(super) fn install(
     ));
     let assign = gtk::Button::with_label("Move selected room to group");
     assign.set_widget_name("group-assign");
-    side.append(&assign);
+    tools.append(&assign);
     assign.connect_clicked(glib::clone!(
         #[strong]
         rows,
@@ -371,44 +663,6 @@ pub(super) fn install(
                 _ => return,
             };
             layout.borrow_mut().place(&room, value, i64::MAX);
-            save();
-        }
-    ));
-    let rename = gtk::Button::with_label("Rename selected group");
-    rename.set_widget_name("group-rename");
-    side.append(&rename);
-    rename.connect_clicked(glib::clone!(
-        #[strong]
-        rows,
-        #[strong]
-        selection,
-        #[strong]
-        name,
-        #[strong]
-        layout,
-        #[strong]
-        save,
-        move |_| {
-            let Some(Row::Header(old)) = rows.borrow().get(selection.selected() as usize).cloned()
-            else {
-                return;
-            };
-            let new = name.text().trim().to_owned();
-            let mut data = layout.borrow_mut();
-            if old.is_empty() || new.is_empty() || data.groups.iter().any(|g| g.name == new) {
-                return;
-            }
-            if let Some(group) = data.groups.iter_mut().find(|g| g.name == old) {
-                group.name.clone_from(&new);
-            }
-            for rooms in data.placements.values_mut() {
-                for (group, _) in rooms.values_mut() {
-                    if *group == old {
-                        group.clone_from(&new);
-                    }
-                }
-            }
-            drop(data);
             save();
         }
     ));

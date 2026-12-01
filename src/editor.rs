@@ -22,6 +22,7 @@ pub fn configure(
     buffer: &sourceview5::Buffer,
     send: &gtk::Button,
     container: &gtk::Box,
+    conversation: &gtk::Box,
 ) {
     let options = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let enter = gtk::CheckButton::with_label("Enter sends");
@@ -56,7 +57,7 @@ pub fn configure(
     }
     let suggestions = gtk::DropDown::from_strings(&[]);
     suggestions.set_visible(false);
-    options.append(&suggestions);
+    conversation.append(&suggestions);
     container.append(&options);
     let choices = Rc::new(RefCell::new(Vec::<String>::new()));
     buffer.connect_cursor_position_notify(glib::clone!(

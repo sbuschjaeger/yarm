@@ -191,8 +191,13 @@ pub fn install(
             }
         }
     ));
-    let attach = gtk::Button::with_label("Attach files");
-    container.append(&attach);
+    let attach = gtk::Button::builder()
+        .icon_name("mail-attachment-symbolic")
+        .tooltip_text("Attach files")
+        .valign(gtk::Align::Center)
+        .build();
+    attach.add_css_class("flat");
+    container.prepend(&attach);
     attach.connect_clicked(glib::clone!(
         #[weak]
         window,

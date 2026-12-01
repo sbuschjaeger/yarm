@@ -1,12 +1,14 @@
 # Native Matrix client for GNOME
 
-Build and launch with `cargo run --locked`. Enter the homeserver URL and username, then sign in. **Remember session** stores the Matrix session and the key for its encrypted SQLite store and search index in Secret Service. Clear the checkbox for a temporary session. Additional sign-ins add accounts to the same sidebar.
+Build and launch with `cargo run --locked`. Choose **Add account** on the welcome screen or open **Preferences** from the sidebar menu. Enter the homeserver URL and username, then sign in. **Remember session** stores the Matrix session and the key for its encrypted SQLite store and search index in Secret Service. Clear the checkbox for a temporary session. Additional sign-ins add accounts to the same sidebar.
 
-Select a room to read and send messages. Use **Ctrl+K** for room and local message search. Activate a message to reply, edit, react or open its thread. Desktop settings control background sync and notification previews. LanguageTool is opt-in under **Grammar**. Its default endpoint is a user-managed service at `http://127.0.0.1:8081/v2/check`.
+Use **All accounts** to switch between servers and identities. Drag rooms between groups and use the pencil beside a group to rename it. Select a room to read and send messages. Scrolling to the top loads older history. Use **Ctrl+K** for room and local message search. Activate a message to reply, edit, react or open its thread. Desktop settings control background sync and notification previews. LanguageTool is opt-in under **Grammar**. Its default endpoint is a user-managed service at `http://127.0.0.1:8081/v2/check`.
+
+The search palette in the running GTK client: [light appearance](docs/search-light.png) and [dark appearance](docs/search-dark.png).
 
 ## Prerequisites
 
-Stable Rust, Cargo, a C/C++ toolchain, pkg-config, GTK 4.12 or newer, GtkSourceView 5 and libspelling development files. Install a spelling dictionary for each desired language. Remembered sessions need a running Secret Service and `secret-tool`. Browser-based OAuth registration uses `MATRIX_NATIVE_CLIENT_URI` for the deployment's public client homepage. The development application ID is `org.example.MatrixNativeDev`.
+Stable Rust, Cargo, a C/C++ toolchain, pkg-config, GTK 4.12 or newer, libadwaita 1, GtkSourceView 5 and libspelling development files. Install a spelling dictionary for each desired language. Remembered sessions need a running Secret Service and `secret-tool`. Browser-based OAuth registration uses `MATRIX_NATIVE_CLIENT_URI` for the deployment's public client homepage. The development application ID is `org.example.MatrixNativeDev`.
 
 ## Build and verification
 

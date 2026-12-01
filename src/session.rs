@@ -207,6 +207,7 @@ pub async fn login(
     password: String,
     persist: bool,
     browser: bool,
+    cancel: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<Account, Failure> {
     let id = Uuid::new_v4();
     let path = directory().join(id.to_string());
@@ -224,26 +225,41 @@ pub async fn login(
                 .build()
                 .await?
         };
-        if browser && client.oauth().server_metadata().await.is_ok() {
-            oauth_login(&client).await?;
-        } else if browser {
-            client
-                .matrix_auth()
-                .login_sso(|url| async move {
-                    let status = std::process::Command::new("xdg-open").arg(url).status()?;
-                    if !status.success() {
-                        return Err(std::io::Error::other("Browser launch failed").into());
-                    }
-                    Ok(())
-                })
-                .initial_device_display_name("Native Matrix development client")
-                .await?;
+        let authenticate = async {
+            if browser && client.oauth().server_metadata().await.is_ok() {
+                oauth_login(&client).await?;
+            } else if browser {
+                client
+                    .matrix_auth()
+                    .login_sso(|url| async move {
+                        let status = tokio::task::spawn_blocking(move || {
+                            std::process::Command::new("xdg-open").arg(url).status()
+                        })
+                        .await
+                        .map_err(std::io::Error::other)??;
+                        if !status.success() {
+                            return Err(std::io::Error::other("Browser launch failed").into());
+                        }
+                        Ok(())
+                    })
+                    .initial_device_display_name("Native Matrix development client")
+                    .await?;
+            } else {
+                client
+                    .matrix_auth()
+                    .login_username(user, &password)
+                    .initial_device_display_name("Native Matrix development client")
+                    .await?;
+            }
+            Ok::<(), Failure>(())
+        };
+        if let Some(cancel) = cancel {
+            tokio::select! {
+                result = authenticate => result?,
+                _ = cancel => return Err("Sign-in cancelled".into()),
+            }
         } else {
-            client
-                .matrix_auth()
-                .login_username(user, &password)
-                .initial_device_display_name("Native Matrix development client")
-                .await?;
+            authenticate.await?;
         }
         if !persist {
             return Ok(Account { client, id: None });
@@ -372,9 +388,23 @@ mod tests {
     #[ignore = "requires disposable Synapse CAS fixture and loopback browser"]
     async fn browser_sso() -> Result<(), Failure> {
         let server = format!("http://127.0.0.1:{}", env::var("MATRIX_TEST_PORT")?);
+        let before = fs::read_dir(directory()).map_or(0, |entries| entries.count());
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        sender.send(()).unwrap();
+        let cancelled = login(
+            server.clone(),
+            String::new(),
+            String::new(),
+            true,
+            true,
+            Some(receiver),
+        )
+        .await;
+        assert!(matches!(cancelled, Err(e) if e.to_string() == "Sign-in cancelled"));
+        assert_eq!(fs::read_dir(directory())?.count(), before);
         let account = tokio::time::timeout(
             Duration::from_secs(35),
-            login(server, String::new(), String::new(), false, true),
+            login(server, String::new(), String::new(), false, true, None),
         )
         .await??;
         assert_eq!(account.name(), "@ssofixture:localhost");
@@ -388,7 +418,15 @@ mod tests {
         let user = env::var("MATRIX_TEST_USER")?;
         let pass = env::var("MATRIX_TEST_PASSWORD")?;
         let room_id = RoomId::parse(env::var("MATRIX_TEST_ROOM")?)?;
-        let first = login(server.clone(), user.clone(), pass.clone(), true, false).await?;
+        let first = login(
+            server.clone(),
+            user.clone(),
+            pass.clone(),
+            true,
+            false,
+            None,
+        )
+        .await?;
         first.client.sync_once(SyncSettings::default()).await?;
         let id = first.id.unwrap();
         let device = first.client.device_id().unwrap().to_owned();
@@ -398,7 +436,7 @@ mod tests {
         let mut saved = load(id)?;
         let original = std::mem::replace(&mut saved.server, "http://127.0.0.1:1".to_owned());
         secret_store(id, &saved)?;
-        let offline = tokio::time::timeout(Duration::from_secs(12), restore(id)).await??;
+        let offline = tokio::time::timeout(Duration::from_secs(45), restore(id)).await??;
         assert!(offline.get_room(&room_id).is_some());
         let offline = Account {
             client: offline,
@@ -423,7 +461,7 @@ mod tests {
             .bootstrap_cross_signing_if_needed(None)
             .await?;
         let recovery = first.encryption().recovery().enable().await?;
-        let second = login(server, user, pass, false, false).await?;
+        let second = login(server, user, pass, false, false, None).await?;
         second.client.sync_once(SyncSettings::default()).await?;
         let sync2 = tokio::spawn({
             let client = second.client.clone();

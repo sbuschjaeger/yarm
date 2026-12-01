@@ -10,10 +10,11 @@ use std::{io::Cursor, sync::Arc};
 use tokio::{runtime::Runtime, sync::Semaphore};
 
 struct Row {
+    day: Option<String>,
     item: Arc<TimelineItem>,
     room: Room,
 }
-fn decode(data: Vec<u8>, edge: u32) -> Result<image::RgbaImage, Failure> {
+pub(super) fn decode(data: Vec<u8>, edge: u32) -> Result<image::RgbaImage, Failure> {
     if data.len() > 32 * 1024 * 1024 {
         return Err("Image exceeds size limit".into());
     }
@@ -30,7 +31,7 @@ fn decode(data: Vec<u8>, edge: u32) -> Result<image::RgbaImage, Failure> {
     reader.limits(limits);
     Ok(reader.decode()?.thumbnail(edge, edge).to_rgba8())
 }
-fn texture(pixels: image::RgbaImage) -> gdk::MemoryTexture {
+pub(super) fn texture(pixels: image::RgbaImage) -> gdk::MemoryTexture {
     let (w, h) = pixels.dimensions();
     gdk::MemoryTexture::new(
         w as i32,
@@ -40,7 +41,10 @@ fn texture(pixels: image::RgbaImage) -> gdk::MemoryTexture {
         w as usize * 4,
     )
 }
-pub fn new(runtime: Arc<Runtime>) -> (gtk::ListView, gio::ListStore) {
+pub fn new(
+    runtime: Arc<Runtime>,
+    avatars: crate::avatars::Avatars,
+) -> (gtk::ListView, gio::ListStore) {
     let model = gio::ListStore::new::<glib::BoxedAnyObject>();
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(|_, obj| {
@@ -59,7 +63,26 @@ pub fn new(runtime: Arc<Runtime>) -> (gtk::ListView, gio::ListStore) {
                 .halign(gtk::Align::Start)
                 .build(),
         );
-        item.set_child(Some(&row));
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        line.set_margin_start(18);
+        line.set_margin_end(18);
+        line.set_margin_top(8);
+        line.set_margin_bottom(8);
+        let avatar = adw::Avatar::new(36, None, true);
+        avatar.set_valign(gtk::Align::Start);
+        line.append(&avatar);
+        row.set_hexpand(true);
+        row.set_spacing(6);
+        line.append(&row);
+        let outer = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let day = gtk::Label::new(None);
+        day.add_css_class("caption-heading");
+        day.add_css_class("dim-label");
+        day.set_margin_top(10);
+        day.set_margin_bottom(6);
+        outer.append(&day);
+        outer.append(&line);
+        item.set_child(Some(&outer));
     });
     let downloads = Arc::new(Semaphore::new(3));
     factory.connect_bind(move |_, obj| {
@@ -67,7 +90,38 @@ pub fn new(runtime: Arc<Runtime>) -> (gtk::ListView, gio::ListStore) {
         let object = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
         let row = object.borrow::<Row>();
         let event = row.item.as_event().unwrap();
-        let widget = item.child().unwrap();
+        let outer = item.child().unwrap();
+        let day = outer.first_child().and_downcast::<gtk::Label>().unwrap();
+        day.set_visible(row.day.is_some());
+        day.set_text(row.day.as_deref().unwrap_or(""));
+        let line = outer.last_child().unwrap();
+        let avatar = line.first_child().and_downcast::<adw::Avatar>().unwrap();
+        let message = matches!(
+            event.content(),
+            matrix_sdk_ui::timeline::TimelineItemContent::MsgLike(_)
+        );
+        avatar.set_visible(message);
+        line.set_margin_top(if message { 8 } else { 1 });
+        line.set_margin_bottom(if message { 8 } else { 1 });
+        if message {
+            line.remove_css_class("dim-label");
+        } else {
+            line.add_css_class("dim-label");
+        }
+        avatar.set_text(Some(actions::sender_name(event)));
+        avatar.set_tooltip_text(Some(event.sender().as_str()));
+        let uri = match event.sender_profile() {
+            matrix_sdk_ui::timeline::TimelineDetails::Ready(profile) => profile.avatar_url.clone(),
+            _ => None,
+        };
+        let weak_item = item.downgrade();
+        let expected = object.downgrade();
+        avatars.bind(&avatar, row.room.client(), uri, move || {
+            weak_item.upgrade().is_some_and(|i| {
+                i.item().and_downcast::<glib::BoxedAnyObject>() == expected.upgrade()
+            })
+        });
+        let widget = line.last_child().unwrap();
         let label = widget.first_child().and_downcast::<gtk::Label>().unwrap();
         label.set_markup(&actions::render(event));
         let picture = widget.last_child().and_downcast::<gtk::Picture>().unwrap();
@@ -153,16 +207,33 @@ pub fn update(
         .zip(next)
         .take_while(|(a, b)| Arc::ptr_eq(a, b))
         .count();
+    if start == old.len() && start == next.len() {
+        return;
+    }
     let tail = old[start..]
         .iter()
         .rev()
         .zip(next[start..].iter().rev())
         .take_while(|(a, b)| Arc::ptr_eq(a, b))
-        .count();
+        .count()
+        .saturating_sub(1);
+    let date = |item: &TimelineItem| {
+        let timestamp = item.as_event()?.timestamp();
+        glib::DateTime::from_unix_local((u64::from(timestamp.get()) / 1000) as i64)
+            .ok()?
+            .format("%A, %e %B %Y")
+            .ok()
+    };
     let added: Vec<_> = next[start..next.len() - tail]
         .iter()
-        .map(|item| {
+        .enumerate()
+        .map(|(offset, item)| {
+            let today = date(item);
+            let previous = (start + offset).checked_sub(1).and_then(|i| date(&next[i]));
             glib::BoxedAnyObject::new(Row {
+                day: today
+                    .filter(|v| Some(v) != previous.as_ref())
+                    .map(|v| v.to_string()),
                 item: item.clone(),
                 room: room.clone(),
             })

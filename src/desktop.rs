@@ -36,7 +36,7 @@ pub(super) fn install(
     status: &gtk::Label,
 ) -> Notify {
     let app = window.application().unwrap();
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let row = gtk::Box::new(gtk::Orientation::Vertical, 12);
     let background = gtk::CheckButton::with_label("Keep syncing after close");
     background.set_widget_name("background-toggle");
     let autostart = gtk::CheckButton::with_label("Start at login");
@@ -71,11 +71,7 @@ pub(super) fn install(
     row.append(&previews);
     let quit = gtk::Button::with_label("Quit");
     row.append(&quit);
-    let details = gtk::Expander::builder()
-        .label("Desktop settings")
-        .child(&row)
-        .build();
-    host.prepend(&details);
+    host.append(&row);
     let permitted = Rc::new(Cell::new(false));
     let configure = Rc::new(glib::clone!(
         #[strong]

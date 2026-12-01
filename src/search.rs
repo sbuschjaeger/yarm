@@ -50,29 +50,81 @@ pub(super) fn install(
     state: Rc<RefCell<State>>,
     open: Open,
     runtime: Arc<Runtime>,
-) {
+) -> Rc<dyn Fn()> {
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 6);
     panel.set_halign(gtk::Align::Center);
     panel.set_valign(gtk::Align::Center);
-    panel.set_width_request(480);
+    let backdrop = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    backdrop.set_widget_name("search-backdrop");
+    backdrop.set_visible(false);
+    overlay.add_overlay(&backdrop);
+    panel.set_width_request(460);
+    panel.set_widget_name("search-palette");
+    panel.update_property(&[gtk::accessible::Property::Label(
+        "Search rooms and messages",
+    )]);
     panel.add_css_class("background");
     let entry = gtk::Entry::builder()
         .placeholder_text("Search rooms and local messages")
         .build();
     entry.set_widget_name("search-query");
-    let scope = gtk::DropDown::from_strings(&["All", "Rooms", "Messages"]);
-    panel.append(&entry);
-    panel.append(&scope);
-    let rows = gtk::ListBox::new();
+    entry.set_icon_from_icon_name(
+        gtk::EntryIconPosition::Primary,
+        Some("system-search-symbolic"),
+    );
+    let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    entry.set_hexpand(true);
+    top.append(&entry);
+    let close = gtk::Button::builder()
+        .icon_name("window-close-symbolic")
+        .tooltip_text("Close search (Escape)")
+        .build();
+    close.add_css_class("flat");
+    top.append(&close);
+    panel.append(&top);
+    let scopes = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    scopes.set_widget_name("search-scopes");
+    let tabs = ["All", "Rooms", "Messages"].map(gtk::ToggleButton::with_label);
+    for tab in &tabs {
+        scopes.append(tab);
+    }
+    for tab in &tabs[1..] {
+        tab.set_group(Some(&tabs[0]));
+    }
+    tabs[0].set_active(true);
+    panel.append(&scopes);
+    let scope = Rc::new(Cell::new(0usize));
+    let results = gtk::StringList::new(&[]);
+    let selection = gtk::SingleSelection::new(Some(results.clone()));
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        item.set_child(Some(&gtk::Label::builder().xalign(0.).wrap(true).build()));
+    });
+    factory.connect_bind(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let label = item.child().and_downcast::<gtk::Label>().unwrap();
+        label.set_markup(
+            &item
+                .item()
+                .and_downcast::<gtk::StringObject>()
+                .unwrap()
+                .string(),
+        );
+    });
+    let rows = gtk::ListView::new(Some(selection.clone()), Some(factory));
     rows.set_widget_name("search-results");
-    rows.set_selection_mode(gtk::SelectionMode::Single);
+    rows.set_single_click_activate(true);
+    rows.update_property(&[gtk::accessible::Property::Label("Search results")]);
     panel.append(
         &gtk::ScrolledWindow::builder()
             .min_content_height(240)
             .child(&rows)
             .build(),
     );
-    let status = gtk::Label::new(None);
+    let status = gtk::Label::builder().xalign(0.).wrap(true).build();
+    status.add_css_class("dim-label");
+    status.add_css_class("caption");
     panel.append(&status);
     panel.set_visible(false);
     overlay.add_overlay(&panel);
@@ -97,7 +149,7 @@ pub(super) fn install(
         #[strong]
         hits,
         #[strong]
-        rows,
+        results,
         #[strong]
         generation,
         #[strong]
@@ -111,12 +163,10 @@ pub(super) fn install(
             let seq = generation.get() + 1;
             generation.set(seq);
             hits.borrow_mut().clear();
-            while let Some(row) = rows.first_child() {
-                rows.remove(&row);
-            }
+            results.splice(0, results.n_items(), &[]);
             let query = entry.text().to_string();
             let accounts = state.borrow();
-            if scope.selected() != 2 {
+            if scope.get() != 2 {
                 let mut candidates = Vec::new();
                 for (account, rooms) in &accounts.rooms {
                     for room in rooms {
@@ -150,17 +200,20 @@ pub(super) fn install(
                     )
                 });
                 for (_, _, name, account, room) in candidates.into_iter().take(40) {
-                    rows.append(&gtk::Label::new(Some(&format!("{name} · {account}"))));
+                    results.append(&format!(
+                        "<b>{}</b>\n<small>{}</small>",
+                        glib::markup_escape_text(&name),
+                        glib::markup_escape_text(account)
+                    ));
                     hits.borrow_mut().push((room.clone(), None));
                 }
             }
-            rows.select_row(rows.row_at_index(0).as_ref());
             status.set_text(if hits.borrow().is_empty() {
                 "No matching rooms"
             } else {
                 ""
             });
-            if query.is_empty() || scope.selected() == 1 {
+            if query.is_empty() || scope.get() == 1 {
                 return;
             }
             let clients: Vec<_> = accounts
@@ -179,7 +232,7 @@ pub(super) fn install(
                 #[strong]
                 hits,
                 #[strong]
-                rows,
+                results,
                 #[strong]
                 status,
                 #[strong]
@@ -274,17 +327,8 @@ pub(super) fn install(
                                 } else {
                                     markup.push_str(&glib::markup_escape_text(&excerpt));
                                 }
-                                rows.append(
-                                    &gtk::Label::builder()
-                                        .use_markup(true)
-                                        .label(&markup)
-                                        .wrap(true)
-                                        .build(),
-                                );
+                                results.append(&markup);
                                 hits.borrow_mut().push((room, Some(event)));
-                            }
-                            if rows.selected_row().is_none() {
-                                rows.select_row(rows.row_at_index(0).as_ref());
                             }
                             status.set_text(if !errors.is_empty() {
                                 &errors[0]
@@ -310,10 +354,34 @@ pub(super) fn install(
             refresh();
         }
     ));
+    let dismiss = Rc::new(glib::clone!(
+        #[strong]
+        panel,
+        #[strong]
+        generation,
+        #[strong]
+        request,
+        #[strong]
+        results,
+        #[strong]
+        hits,
+        move || {
+            generation.set(generation.get() + 1);
+            if let Some(task) = request.borrow_mut().take() {
+                task.abort();
+            }
+            results.splice(0, results.n_items(), &[]);
+            hits.borrow_mut().clear();
+            panel.set_visible(false);
+        }
+    ));
     panel.connect_visible_notify(glib::clone!(
+        #[strong]
+        backdrop,
         #[strong]
         overlay,
         move |p| {
+            backdrop.set_visible(p.is_visible());
             if let Some(child) = overlay.child() {
                 child.set_sensitive(!p.is_visible());
             }
@@ -322,20 +390,33 @@ pub(super) fn install(
     entry.connect_changed(glib::clone!(
         #[strong]
         refresh,
-        move |_| refresh()
+        move |_| {
+            limit.set(40);
+            refresh()
+        }
     ));
-    scope.connect_selected_notify(glib::clone!(
-        #[strong]
-        refresh,
-        move |_| refresh()
-    ));
-    rows.connect_row_activated(glib::clone!(
+    for (index, tab) in tabs.into_iter().enumerate() {
+        tab.connect_toggled(glib::clone!(
+            #[strong]
+            scope,
+            #[strong]
+            refresh,
+            move |button| {
+                if button.is_active() {
+                    scope.set(index);
+                    refresh();
+                }
+            }
+        ));
+    }
+    rows.connect_activate(glib::clone!(
         #[strong]
         panel,
         #[strong]
         generation,
         move |_, row| {
-            if let Some((room, event)) = hits.borrow().get(row.index() as usize).cloned() {
+            let selected = hits.borrow().get(row as usize).cloned();
+            if let Some((room, event)) = selected {
                 generation.set(generation.get() + 1);
                 panel.set_visible(false);
                 open(room, event.map(crate::backend::Focus::Event));
@@ -345,6 +426,30 @@ pub(super) fn install(
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let prior = Rc::new(RefCell::new(None::<gtk::Widget>));
+    let close_palette = Rc::new(glib::clone!(
+        #[strong]
+        prior,
+        #[strong]
+        dismiss,
+        move || {
+            dismiss();
+            if let Some(widget) = prior.borrow_mut().take() {
+                widget.grab_focus();
+            }
+        }
+    ));
+    close.connect_clicked(glib::clone!(
+        #[strong]
+        close_palette,
+        move |_| close_palette()
+    ));
+    let outside = gtk::GestureClick::new();
+    outside.connect_released(glib::clone!(
+        #[strong]
+        close_palette,
+        move |_, _, _, _| close_palette()
+    ));
+    backdrop.add_controller(outside);
     let show = gtk::gio::SimpleAction::new("search", None);
     show.connect_activate(glib::clone!(
         #[weak]
@@ -368,39 +473,51 @@ pub(super) fn install(
         }
     ));
     window.add_action(&show);
-    keys.connect_key_pressed(glib::clone!(move |_, key, _, mods| {
-        if key == gdk::Key::k && mods.contains(gdk::ModifierType::CONTROL_MASK) {
-            show.activate(None);
-            return glib::Propagation::Stop;
-        }
-        if !panel.is_visible() {
-            return glib::Propagation::Proceed;
-        }
-        let i = rows.selected_row().map_or(0, |r| r.index());
-        match key {
-            gdk::Key::Escape => {
-                generation.set(generation.get() + 1);
-                panel.set_visible(false);
-                if let Some(w) = prior.borrow_mut().take() {
-                    w.grab_focus();
-                }
+    keys.connect_key_pressed(glib::clone!(
+        #[weak]
+        window,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_, key, _, mods| {
+            if key == gdk::Key::k && mods.contains(gdk::ModifierType::CONTROL_MASK) {
+                show.activate(None);
+                return glib::Propagation::Stop;
             }
-            gdk::Key::Down => {
-                if let Some(r) = rows.row_at_index(i + 1) {
-                    rows.select_row(Some(&r));
-                }
+            if !panel.is_visible() {
+                return glib::Propagation::Proceed;
             }
-            gdk::Key::Up => rows.select_row(rows.row_at_index((i - 1).max(0)).as_ref()),
-            gdk::Key::Return => {
-                if let Some(r) = rows.selected_row() {
-                    r.emit_activate();
+            let i = selection.selected();
+            match key {
+                gdk::Key::Escape => {
+                    close_palette();
                 }
+                gdk::Key::Down => {
+                    if i.saturating_add(1) < selection.n_items() {
+                        rows.scroll_to(i + 1, gtk::ListScrollFlags::SELECT, None);
+                    }
+                }
+                gdk::Key::Up => {
+                    if i != gtk::INVALID_LIST_POSITION {
+                        rows.scroll_to(i.saturating_sub(1), gtk::ListScrollFlags::SELECT, None);
+                    }
+                }
+                gdk::Key::Return => {
+                    if gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|widget| {
+                        widget.is::<gtk::Button>() || widget.is::<gtk::ToggleButton>()
+                    }) {
+                        return glib::Propagation::Proceed;
+                    }
+                    if i < selection.n_items() {
+                        rows.emit_by_name::<()>("activate", &[&i]);
+                    }
+                }
+                _ => return glib::Propagation::Proceed,
             }
-            _ => return glib::Propagation::Proceed,
+            glib::Propagation::Stop
         }
-        glib::Propagation::Stop
-    }));
+    ));
     window.add_controller(keys);
+    dismiss
 }
 
 #[cfg(test)]

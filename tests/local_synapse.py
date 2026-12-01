@@ -89,7 +89,9 @@ def run(executable, args):
             password = secrets.token_urlsafe()
             token = api(base, "register", dict(username="probe", password=password,
                                                auth={"type": "m.login.dummy"}))["access_token"]
-            room = api(base, "createRoom", {"name": "Fixture room"}, token)["room_id"]
+            preview = bool(os.environ.get("MATRIX_TEST_SCREENSHOT"))
+            title = "Design room" if preview else "Fixture room"
+            room = api(base, "createRoom", {"name": title}, token)["room_id"]
             event = api(base, f"rooms/{room}/send/m.room.message/one",
                         dict(msgtype="m.text", body="feasibility"), token, "PUT")["event_id"]
             peer_password = secrets.token_urlsafe()
@@ -97,6 +99,47 @@ def run(executable, args):
                                                auth={"type": "m.login.dummy"}))["access_token"]
             api(base, f"rooms/{room}/invite", {"user_id": "@peer:localhost"}, token)
             api(base, f"rooms/{room}/join", {}, peer)
+            if preview:
+                from io import BytesIO
+                from PIL import Image, ImageDraw
+
+                # Exercise actual Matrix room avatars, media uploads and inline thumbnails.
+                board = Image.new("RGB", (432, 144), "#faf9fc")
+                draw = ImageDraw.Draw(board)
+                icons = [
+                    ("#efe5fc", "#925cce", [(25, 72), (112, 28), (92, 102), (48, 113)]),
+                    ("#e5f4e4", "#559a67", [(28, 104), (46, 49), (112, 30), (95, 92)]),
+                    ("#fff1d9", "#e7a639", [(72, 22), (122, 72), (72, 122), (22, 72)]),
+                ]
+                def upload(image):
+                    output = BytesIO()
+                    image.save(output, format="PNG")
+                    request = Request(f"http://127.0.0.1:{port}/_matrix/media/v3/upload",
+                                      output.getvalue(), {"Content-Type":"image/png", "Authorization":f"Bearer {token}"})
+                    with urlopen(request, timeout=15) as result:
+                        return json.load(result)["content_uri"]
+                for i, (background, ink, polygon) in enumerate(icons):
+                    draw.rounded_rectangle((i*144+3, 3, (i+1)*144-3, 141), radius=20, fill=background)
+                    draw.polygon([(x+i*144,y) for x,y in polygon], fill=ink)
+                avatar = upload(board.crop((0,0,144,144)))
+                api(base, f"rooms/{room}/state/m.room.avatar", {"url":avatar}, token, "PUT")
+                for account, user, name in [(token,"probe","Mira Chen"), (peer,"peer","Jon Bell")]:
+                    api(base, f"profile/@{user}:localhost/displayname", {"displayname": name}, account, "PUT")
+                for index, (account, body) in enumerate([
+                        (token, "I added the first round of room icons to the design file."),
+                        (peer, "The folded one reads well at small sizes."),
+                        (token, "I’ll add that version to the set.")]):
+                    api(base, f"rooms/{room}/send/m.room.message/preview{index}",
+                        dict(msgtype="m.text", body=body), account, "PUT")
+                    if index == 0:
+                        uri = upload(board)
+                        image_event = api(base, f"rooms/{room}/send/m.room.message/preview-image",
+                            {"msgtype":"m.image","body":"Room icon studies","url":uri,
+                             "info":{"mimetype":"image/png","w":432,"h":144}},token,"PUT")["event_id"]
+                        api(base, f"rooms/{room}/send/m.reaction/preview-reaction",
+                            {"m.relates_to":{"rel_type":"m.annotation","event_id":image_event,"key":"👍"}},peer,"PUT")
+                for name in ("Product", "Sprint", "Community"):
+                    api(base, "createRoom", {"name": name}, token)
             total = int(os.environ.get("MATRIX_TEST_SCALE", "1"))
             if total > 1:
                 from concurrent.futures import ThreadPoolExecutor
@@ -108,8 +151,15 @@ def run(executable, args):
                             dict(msgtype="m.text", body=f"scale fixture message {seq}"), account, "PUT")
                 with ThreadPoolExecutor(max_workers=4) as workers:
                     list(workers.map(seed, range(1, total)))
+            source = os.environ.get("MATRIX_TEST_DICTIONARY")
+            if source:
+                from shutil import copyfile
+                dictionaries = Path(directory, "enchant/hunspell")
+                dictionaries.mkdir(parents=True)
+                for ext in ("aff", "dic"):
+                    copyfile(Path(source, f"en_US.{ext}"), dictionaries / f"en_US.{ext}")
             env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"], MATRIX_TEST_USER="probe", MATRIX_TEST_PASSWORD=password,
-                       MATRIX_TEST_PORT=str(port), MATRIX_TEST_ROOM=room, MATRIX_TEST_EVENT=event,
+                       MATRIX_TEST_PORT=str(port), MATRIX_TEST_ROOM_NAME=title, MATRIX_TEST_ROOM=room, MATRIX_TEST_EVENT=event,
                        MATRIX_TEST_QUERY="feasibility", MATRIX_TEST_SECOND_PASSWORD=peer_password,
                        XDG_DATA_HOME=str(Path(directory, "app-data")),
                        XDG_CONFIG_HOME=directory, XDG_CACHE_HOME=directory)

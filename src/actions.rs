@@ -7,6 +7,17 @@ use matrix_sdk_ui::timeline::EventTimelineItem;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use tokio::runtime::Runtime;
 
+pub(super) async fn retry(
+    room: &matrix_sdk::Room,
+    event: &EventTimelineItem,
+) -> Result<(), crate::backend::Failure> {
+    if let Some(handle) = event.local_echo_send_handle() {
+        handle.unwedge().await?;
+        room.send_queue().set_enabled(true);
+    }
+    Ok(())
+}
+
 pub fn sender_name(event: &EventTimelineItem) -> &str {
     if let matrix_sdk_ui::timeline::TimelineDetails::Ready(profile) = event.sender_profile()
         && !profile.display_name_ambiguous
@@ -16,7 +27,7 @@ pub fn sender_name(event: &EventTimelineItem) -> &str {
     }
     event.sender().as_str()
 }
-pub fn render(event: &EventTimelineItem) -> String {
+pub fn render(event: &EventTimelineItem, continuation: bool) -> String {
     let seconds = u64::from(event.timestamp().get()) / 1000;
     let time = glib::DateTime::from_unix_local(seconds as i64)
         .and_then(|v| v.format("%H:%M"))
@@ -100,6 +111,12 @@ pub fn render(event: &EventTimelineItem) -> String {
         Some(EventSendState::Sent { .. }) => " · sent",
         _ => "",
     };
+    if continuation {
+        return format!(
+            "{body}{} <small>{edited}{delivery}</small>",
+            glib::markup_escape_text(&reactions)
+        );
+    }
     format!(
         "<b>{}</b>   <small>{}{}{}</small>\n{}{}",
         glib::markup_escape_text(sender_name(event)),
@@ -155,7 +172,7 @@ pub(super) fn install(
             dialog.content_area().append(
                 &gtk::Label::builder()
                     .use_markup(true)
-                    .label(render(&event))
+                    .label(render(&event, false))
                     .wrap(true)
                     .max_width_chars(60)
                     .build(),
@@ -290,12 +307,7 @@ pub(super) fn install(
                                         )
                                         .await?;
                                 }
-                                6 => {
-                                    if let Some(h) = event.local_echo_send_handle() {
-                                        h.unwedge().await?;
-                                        room.send_queue().set_enabled(true);
-                                    }
-                                }
+                                6 => retry(&room, &event).await?,
                                 7 => {
                                     if let Some(h) = event.local_echo_send_handle() {
                                         h.abort().await?;

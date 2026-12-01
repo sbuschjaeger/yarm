@@ -16,22 +16,25 @@
 
 - [x] On disposable Synapse, open the same room under two identities, send a reply in the thread pane, confirm its parent event on another device, resize to 520 px, reopen the room drawer and select a room. [Wide GTK screenshot](docs/chat-wide.png).
 
-## Remaining acceptance work
+## Integration and performance checks
 
 - [x] Complete browser SSO through Synapse, a disposable loopback CAS identity provider, the SDK redirect listener and Matrix token login.
 - [x] Complete OAuth dynamic registration, browser login, consent, PKCE token exchange and logout against Synapse 1.166 and MAS 1.30 with TLS and a temporary CA.
 - [x] Cancel remembered browser sign-in and verify removal of the provisional store.
 - [x] Restore cached room and account pause/mute flags with the saved homeserver pointed at an unreachable loopback endpoint.
-- [ ] Exercise reconnect, independent homeserver failure and duplicate sign-in cleanup.
+- [x] Stop one of two loopback Synapse homeservers, send on the healthy server and observe connectivity recover on restart. Sign into an already-active identity and verify cleanup of its provisional account directory.
 - [x] Create, assign, collapse, rename and reopen a group containing one identity’s shared room while keeping the other identity visible.
-- [ ] Verify group reordering, sort and filter across restart.
-- [ ] Verify focused forward pagination, read behavior, retry, emoji selection, spelling dictionaries and grammar service failures through the composer and timeline.
+- [x] Drag a group ahead of another, choose alphabetical order and the unread filter, and load a fresh sidebar from the saved SQLite layout.
+- [x] Open a historical notification before sign-in finishes and paginate forward from its target. Insert an emoji by keyboard, exercise the supplied English dictionary and recover from an unreachable LanguageTool endpoint without losing the draft.
+- [x] Observe a public live-room read receipt on another device. Retry a queued message that actually failed while a second homeserver was offline and observe its remote echo.
 - [x] Upload an encrypted file, receive its encrypted media descriptor on a second device, download it through the app and compare the decrypted bytes.
-- [ ] Exercise drop, paste, confirmation, cancellation and oversized downloads.
-- [ ] Exercise desktop preferences across restart, notification delivery and suppression, cold activation, portal denial and login autostart.
-- [ ] Exercise light and dark themes, keyboard navigation and accessibility.
+- [x] Exercise file drop, upload confirmation and cancellation, and image paste from an isolated compositor clipboard. Reject a real Synapse download exceeding 32 MiB.
+- [x] Restore desktop settings in a new settings instance, create and remove the native login launcher, capture a real notification and route its historical event.
+- [x] Verify active-room notification suppression. Run an isolated Background portal that explicitly rejects access, and verify that the UI clears the requested setting.
+- [x] Inspect light and dark layouts and the narrow view. Use a single native title bar and contrast-aware chat bubbles.
+- [x] Query the running application through a private AT-SPI registry and verify its tab role, named timeline and composer.
 - [x] Measure 1,000 disposable rooms and 10,000 seeded messages with encrypted persistent stores. Foreground PSS reached 317,769 KiB after one account and 359,925 KiB after two. Search including debounce was 247.6 ms p50 and 307.6 ms p95. The fixture used 69,040 KiB on disk. CPU averaged 2.10% of one core during a 30-second idle interval. These measurements predate the redesign.
-- [ ] Record release measurements for initial sync, idle/background and two accounts with 1,000 rooms. Compare PSS, CPU, disk, frame times and navigation/search latency with the design targets.
+- [x] Release run on an i7-1185G7, two accounts, 1,000 disposable rooms and roughly 10,000 seeded messages. First login to room list 5.54 s. First room display 179 ms. Warm reopen 3–12 ms. Palette 16 ms. Search including debounce 259 ms p50 and 267 ms p95. Room-list scroll intervals 18.6 ms p50, 34.4 ms p95 and 47.4 ms maximum. Foreground PSS 393,858 KiB with one large account and 399,063 KiB with two. Immediately after hiding the first account, PSS was 394,172 KiB. CPU averaged 3.57% of one core over 30 s idle. Account data used 68,816 KiB. Search and reopening met the design targets. First display and scroll timing exceeded the 100 ms room and 16.7 ms frame budgets. Idle CPU exceeded 1%. Both memory figures exceeded the typical-account targets on this stress fixture. Measured before the final title-bar and bubble styling.
 - [x] Rebuild the development Flatpak and smoke-test its installed entry point on a private session bus. Format, all-target checks, Clippy, five unit tests and all three Synapse integration tests pass.
 
 The first two-account debug run measured 31.8 ms to room display, 3.9 ms to the search overlay and 247.9 ms to message results including debounce. The first 1,000-room fixture hit Synapse's room-creation rate limit during setup. The harness now configures that limit on the disposable server.

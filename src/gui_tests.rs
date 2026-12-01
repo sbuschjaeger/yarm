@@ -1,0 +1,881 @@
+mod attachments;
+use super::*;
+use std::{
+    env,
+    time::{Duration, Instant},
+};
+fn widget(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+    if root.widget_name() == name {
+        return Some(root.clone());
+    }
+    if let Some(expander) = root.downcast_ref::<gtk::Expander>()
+        && !expander.is_expanded()
+        && let Some(child) = expander.child()
+        && let Some(found) = widget(&child, name)
+    {
+        return Some(found);
+    }
+    if let Some(pop) = root
+        .downcast_ref::<gtk::MenuButton>()
+        .and_then(|b| b.popover())
+        && let Some(child) = pop.child()
+        && let Some(found) = widget(&child, name)
+    {
+        return Some(found);
+    }
+    let mut child = root.first_child();
+    while let Some(w) = child {
+        if let Some(hit) = widget(&w, name) {
+            return Some(hit);
+        }
+        child = w.next_sibling();
+    }
+    None
+}
+#[track_caller]
+fn wait(mut ready: impl FnMut() -> bool) -> Result<(), backend::Failure> {
+    let context = glib::MainContext::default();
+    let start = Instant::now();
+    while !ready() {
+        while context.pending() {
+            context.iteration(false);
+        }
+        if start.elapsed() > Duration::from_secs(45) {
+            return Err(format!(
+                "GUI acceptance timeout at {}",
+                std::panic::Location::caller()
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    Ok(())
+}
+#[test]
+#[ignore = "requires tests/local_synapse.py and a graphical session"]
+fn native_send_and_history() -> Result<(), backend::Failure> {
+    gtk::init()?;
+    let runtime = Arc::new(Runtime::new()?);
+    let app = gtk::Application::builder()
+        .application_id("org.example.MatrixNativeDev.Test")
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gtk::gio::Cancellable::NONE)?;
+    // Capture the normal GNotification wire format on the fixture's private bus.
+    let bus = app.dbus_connection().ok_or("No test session bus")?;
+    let interface = gtk::gio::DBusNodeInfo::for_xml(r#"<node><interface name="org.gtk.Notifications">
+        <method name="AddNotification"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/></method>
+        </interface></node>"#)?.lookup_interface("org.gtk.Notifications").unwrap();
+    let notices = Rc::new(RefCell::new(Vec::new()));
+    let captured = notices.clone();
+    let registration = bus
+        .register_object("/org/gtk/Notifications", &interface)
+        .method_call(move |_, _, _, _, _, params, reply| {
+            captured.borrow_mut().push(params);
+            reply.return_value(None);
+        })
+        .build()?;
+    let acquired = Rc::new(std::cell::Cell::new(false));
+    let ready = acquired.clone();
+    let owner = gtk::gio::bus_own_name_on_connection(
+        &bus,
+        "org.gtk.Notifications",
+        gtk::gio::BusNameOwnerFlags::NONE,
+        move |_, _| ready.set(true),
+        |_, _| {},
+    );
+    wait(|| acquired.get())?;
+    build(&app, runtime.clone());
+    if env::var_os("MATRIX_TEST_DICTIONARY").is_some() {
+        let checker = libspelling::Checker::default();
+        checker.set_language("en_US");
+        assert!(checker.check_word("hello"));
+        assert!(!checker.check_word("helllo"));
+        assert!(!checker.list_corrections("helllo").is_empty());
+    }
+    let win = app.windows()[0].clone();
+    win.present();
+    assert!(
+        win.titlebar()
+            .and_downcast::<gtk::HeaderBar>()
+            .is_some_and(|bar| bar.shows_title_buttons())
+    );
+    let root = win.upcast_ref();
+    let get = |name: &str| {
+        widget(root, name)
+            .or_else(|| {
+                gtk::Window::list_toplevels()
+                    .iter()
+                    .find_map(|w| widget(w, name))
+            })
+            .unwrap_or_else(|| panic!("Missing GTK control {name}"))
+    };
+    get("homeserver")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .set_text(&format!(
+            "http://127.0.0.1:{}",
+            env::var("MATRIX_TEST_PORT")?
+        ));
+    get("username")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .set_text(&env::var("MATRIX_TEST_USER")?);
+    get("password")
+        .downcast::<gtk::PasswordEntry>()
+        .unwrap()
+        .set_text(&env::var("MATRIX_TEST_PASSWORD")?);
+    let scale = env::var("MATRIX_TEST_SCALE")
+        .ok()
+        .and_then(|n| n.parse::<u32>().ok())
+        .unwrap_or(1);
+    get("remember-session")
+        .downcast::<gtk::CheckButton>()
+        .unwrap()
+        .set_active(scale > 1);
+    if env::var_os("MATRIX_TEST_HISTORY").is_some() {
+        let target = (
+            "@probe:localhost",
+            env::var("MATRIX_TEST_ROOM")?,
+            env::var("MATRIX_TEST_EVENT")?,
+        )
+            .to_variant();
+        gtk::prelude::ActionGroupExt::activate_action(&app, "open-event", Some(&target));
+    }
+    let sync_start = Instant::now();
+    get("sign-in")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    let rooms = get("room-list").downcast::<gtk::ListView>().unwrap();
+    let model = rooms.model().unwrap();
+    let fixture_name = env::var("MATRIX_TEST_ROOM_NAME").unwrap_or_else(|_| "Fixture room".into());
+    let row_for = |account: &str| {
+        (0..model.n_items()).find(|&i| {
+            model
+                .item(i)
+                .and_downcast::<gtk::StringObject>()
+                .is_some_and(|v| v.string().contains(&fixture_name) && v.string().contains(account))
+        })
+    };
+    wait(|| row_for("@probe:localhost").is_some())?;
+    eprintln!(
+        "Initial login to room list {:.1} ms",
+        sync_start.elapsed().as_secs_f64() * 1000.
+    );
+    if env::var_os("MATRIX_TEST_HISTORY").is_some() {
+        let newer = get("history-forward").downcast::<gtk::Button>().unwrap();
+        let history = get("timeline")
+            .downcast::<gtk::ListView>()
+            .unwrap()
+            .model()
+            .unwrap();
+        wait(|| newer.is_visible() && history.n_items() > 0)?;
+        let before = history.n_items();
+        newer.emit_clicked();
+        wait(|| history.n_items() > before)?;
+    }
+    let switch = Instant::now();
+    rooms.emit_by_name::<()>("activate", &[&row_for("@probe:localhost").unwrap()]);
+    let messages = get("timeline").downcast::<gtk::ListView>().unwrap();
+    wait(|| messages.model().unwrap().n_items() > 0)?;
+    eprintln!(
+        "First room switch {:.1} ms",
+        switch.elapsed().as_secs_f64() * 1000.
+    );
+    let buffer = get("composer")
+        .downcast::<sourceview5::View>()
+        .unwrap()
+        .buffer();
+    let editor = get("composer").downcast::<sourceview5::View>().unwrap();
+    buffer.set_text(":wave");
+    buffer.place_cursor(&buffer.end_iter());
+    let suggestions = get("emoji-suggestions");
+    wait(|| suggestions.is_visible())?;
+    let controls = editor.observe_controllers();
+    let handled = controls
+        .iter::<glib::Object>()
+        .filter_map(Result::ok)
+        .filter_map(|c| c.downcast::<gtk::EventControllerKey>().ok())
+        .any(|c| {
+            c.emit_by_name::<bool>(
+                "key-pressed",
+                &[&gtk::gdk::Key::Tab, &0u32, &gtk::gdk::ModifierType::empty()],
+            )
+        });
+    assert!(handled);
+    assert!(
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
+            .contains('👋')
+    );
+    let grammar = get("grammar-toggle")
+        .downcast::<gtk::CheckButton>()
+        .unwrap();
+    get("grammar-endpoint")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .set_text("http://127.0.0.1:0/check");
+    grammar.set_active(true);
+    wait(|| {
+        get("grammar-results")
+            .first_child()
+            .and_downcast::<gtk::Label>()
+            .is_some_and(|l| l.text() == "LanguageTool unavailable")
+    })?;
+    grammar.set_active(false);
+    buffer.set_text("");
+    let autostart = get("autostart-toggle")
+        .downcast::<gtk::CheckButton>()
+        .unwrap();
+    let launcher = glib::user_config_dir().join("autostart/org.example.MatrixNativeDev.desktop");
+    autostart.set_active(true);
+    assert!(std::fs::read_to_string(&launcher)?.contains("Exec=matrix-native-dev"));
+    autostart.set_active(false);
+    assert!(!launcher.exists());
+    if scale == 1 {
+        attachments::exercise(&win, &editor, &get("connection-status").downcast().unwrap())?;
+    }
+    let pss = || -> Result<String, backend::Failure> {
+        Ok(std::fs::read_to_string("/proc/self/smaps_rollup")?
+            .lines()
+            .find(|l| l.starts_with("Pss:"))
+            .unwrap_or("unknown")
+            .to_owned())
+    };
+    eprintln!("One account foreground {}", pss()?);
+    let bg = get("background-toggle")
+        .downcast::<gtk::CheckButton>()
+        .unwrap();
+    bg.set_active(true);
+    win.close();
+    wait(|| !win.is_visible())?;
+    eprintln!("Background {}", pss()?);
+    let mut last = Instant::now();
+    let mut warm = Vec::new();
+    for _ in 0..8 {
+        win.present();
+        wait(|| win.is_mapped())?;
+        warm.push(last.elapsed().as_secs_f64() * 1000.);
+        win.close();
+        wait(|| !win.is_visible())?;
+        last = Instant::now();
+    }
+    win.present();
+    wait(|| win.is_mapped())?;
+    bg.set_active(false);
+    eprintln!("Warm window milliseconds {warm:?}");
+    if scale == 1 {
+        let saved = glib::user_data_dir().join("matrix-native-dev/accounts");
+        get("remember-session")
+            .downcast::<gtk::CheckButton>()
+            .unwrap()
+            .set_active(true);
+        get("password")
+            .downcast::<gtk::PasswordEntry>()
+            .unwrap()
+            .set_text(&env::var("MATRIX_TEST_PASSWORD")?);
+        get("sign-in")
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        wait(|| {
+            get("connection-status")
+                .downcast::<gtk::Label>()
+                .unwrap()
+                .text()
+                == "Account already active"
+        })?;
+        wait(|| saved.read_dir().is_ok_and(|mut dirs| dirs.next().is_none()))?;
+        get("remember-session")
+            .downcast::<gtk::CheckButton>()
+            .unwrap()
+            .set_active(false);
+    }
+    buffer.set_text("Unsent account-specific draft");
+    get("username")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .set_text("peer");
+    get("password")
+        .downcast::<gtk::PasswordEntry>()
+        .unwrap()
+        .set_text(&env::var("MATRIX_TEST_SECOND_PASSWORD")?);
+    get("sign-in")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    wait(|| row_for("@peer:localhost").is_some())?;
+    rooms.emit_by_name::<()>("activate", &[&row_for("@peer:localhost").unwrap()]);
+    assert_eq!(buffer.char_count(), 0);
+    let tabs = get("chat-tabs");
+    tabs.first_child()
+        .unwrap()
+        .first_child()
+        .and_downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    assert_eq!(
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
+            .as_str(),
+        "Unsent account-specific draft"
+    );
+    if scale > 1 {
+        wait(|| model.n_items() >= scale + 2)?;
+    }
+    let group_name = get("group-name").downcast::<gtk::Entry>().unwrap();
+    group_name.set_text("Personal");
+    get("group-create")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    let selection = model.clone().downcast::<gtk::SingleSelection>().unwrap();
+    selection.set_selected(row_for("@probe:localhost").unwrap());
+    get("group-assign")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    assert_eq!(row_for("@probe:localhost"), Some(1));
+    selection.set_selected(0);
+    rooms.emit_by_name::<()>("activate", &[&0u32]);
+    assert!(row_for("@probe:localhost").is_none());
+    assert!(row_for("@peer:localhost").is_some());
+    let edit = get("group-inline-rename")
+        .downcast::<gtk::MenuButton>()
+        .unwrap();
+    let field = edit
+        .popover()
+        .unwrap()
+        .child()
+        .and_downcast::<gtk::Entry>()
+        .unwrap();
+    field.set_text("Research");
+    field.emit_activate();
+    assert!(
+        model
+            .item(0)
+            .and_downcast::<gtk::StringObject>()
+            .unwrap()
+            .string()
+            .contains("Research")
+    );
+    rooms.emit_by_name::<()>("activate", &[&0u32]);
+    assert_eq!(row_for("@probe:localhost"), Some(1));
+
+    let start = Instant::now();
+    gtk::prelude::WidgetExt::activate_action(&win, "win.search", None)?;
+    let entry = get("search-query").downcast::<gtk::Entry>().unwrap();
+    let results = get("search-results").downcast::<gtk::ListView>().unwrap();
+    let snapshot = |path: std::ffi::OsString| -> Result<(), backend::Failure> {
+        let paintable = gtk::WidgetPaintable::new(Some(&win));
+        let mut node = None;
+        wait(|| {
+            let snap = gtk::Snapshot::new();
+            paintable.snapshot(&snap, win.width() as f64, win.height() as f64);
+            node = snap.to_node();
+            node.is_some()
+        })?;
+        win.renderer()
+            .ok_or("Window renderer unavailable")?
+            .render_texture(node.unwrap(), None)
+            .save_to_png(path)?;
+        Ok(())
+    };
+    wait(|| entry.is_mapped())?;
+    eprintln!(
+        "Quick switcher opened {:.1} ms",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    if let Some(path) = env::var_os("MATRIX_TEST_OVERLAY_SCREENSHOT") {
+        let frame = Instant::now();
+        wait(|| frame.elapsed() >= Duration::from_millis(300))?;
+        snapshot(path)?;
+    }
+    entry.set_text("superseded");
+    entry.set_text("feasibility");
+    let start = Instant::now();
+    wait(|| results.model().unwrap().n_items() > 0)?;
+    eprintln!(
+        "Message search including debounce {:.1} ms",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    let mut latencies = Vec::new();
+    for _ in 0..20 {
+        entry.set_text("");
+        let start = Instant::now();
+        entry.set_text("feasibility");
+        wait(|| results.model().unwrap().n_items() > 0)?;
+        latencies.push(start.elapsed().as_secs_f64() * 1000.);
+    }
+    latencies.sort_by(f64::total_cmp);
+    eprintln!(
+        "Search with 200 ms debounce p50 {:.1} ms p95 {:.1} ms",
+        latencies[9], latencies[18]
+    );
+    results.emit_by_name::<()>("activate", &[&0u32]);
+    wait(|| messages.model().unwrap().n_items() > 0)?;
+    let target = (
+        String::from("@probe:localhost"),
+        env::var("MATRIX_TEST_ROOM")?,
+        env::var("MATRIX_TEST_EVENT")?,
+    )
+        .to_variant();
+    gtk::prelude::ActionGroupExt::activate_action(&app, "open-event", Some(&target));
+    wait(|| messages.model().unwrap().n_items() > 0)?;
+    rooms.emit_by_name::<()>("activate", &[&row_for("@probe:localhost").unwrap()]);
+    wait(|| messages.model().unwrap().n_items() > 0)?;
+    let tabs = get("chat-tabs");
+    assert_ne!(tabs.first_child(), tabs.last_child());
+    win.set_default_size(1200, 740);
+    wait(|| win.width() > 1000)?;
+    gtk::prelude::WidgetExt::activate_action(
+        &win,
+        "win.open-thread",
+        Some(&env::var("MATRIX_TEST_EVENT")?.to_variant()),
+    )?;
+    let replies = get("thread-messages").downcast::<gtk::ListView>().unwrap();
+    wait(|| replies.is_mapped() && replies.model().unwrap().n_items() > 0)?;
+    if env::var_os("MATRIX_TEST_A11Y").is_some() {
+        let mut probe = std::process::Command::new("/usr/bin/python3")
+            .arg("tests/accessibility.py")
+            .spawn()?;
+        wait(|| probe.try_wait().ok().flatten().is_some())?;
+        assert!(probe.wait()?.success());
+    }
+    let reply = get("thread-reply").downcast::<gtk::Entry>().unwrap();
+    reply.set_text("A reply from the thread pane");
+    reply.emit_activate();
+    wait(|| reply.text().is_empty() && replies.model().unwrap().n_items() > 1)?;
+    if let Some(path) = env::var_os("MATRIX_TEST_SCREENSHOT") {
+        snapshot(path)?;
+    }
+    let nav = get("room-navigation")
+        .downcast::<adw::OverlaySplitView>()
+        .unwrap();
+    win.set_default_size(520, 640);
+    wait(|| nav.is_collapsed() && !nav.shows_sidebar() && get("composer").is_mapped())?;
+    if let Some(path) = env::var_os("MATRIX_TEST_NARROW_SCREENSHOT") {
+        let start = Instant::now();
+        wait(|| start.elapsed() >= Duration::from_millis(350))?;
+        snapshot(path)?;
+    }
+    get("show-rooms")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    wait(|| nav.shows_sidebar())?;
+    rooms.emit_by_name::<()>("activate", &[&row_for("@probe:localhost").unwrap()]);
+    wait(|| !nav.shows_sidebar() && messages.model().unwrap().n_items() > 0)?;
+    win.set_default_size(960, 640);
+    let memory = std::fs::read_to_string("/proc/self/smaps_rollup")?;
+    eprintln!(
+        "Sidebar rows {}; foreground {}",
+        model.n_items(),
+        memory
+            .lines()
+            .find(|l| l.starts_with("Pss:"))
+            .unwrap_or("unknown")
+    );
+    if scale > 1 {
+        let frames = Rc::new(RefCell::new(Vec::new()));
+        let nav_scroll = rooms
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        let adjustment = nav_scroll.vadjustment();
+        let frames_copy = frames.clone();
+        win.add_tick_callback(move |_, clock| {
+            let mut samples = frames_copy.borrow_mut();
+            samples.push(clock.frame_time());
+            adjustment.set_value((samples.len() * 12) as f64);
+            if samples.len() == 121 {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+        wait(|| frames.borrow().len() == 121)?;
+        let mut deltas = frames
+            .borrow()
+            .windows(2)
+            .map(|p| p[1] - p[0])
+            .collect::<Vec<_>>();
+        deltas.sort_unstable();
+        eprintln!(
+            "Room scrolling frame intervals p50/p95/max (µs) {} {} {}",
+            deltas[59], deltas[113], deltas[119]
+        );
+        fn cpu_ticks() -> Result<u64, backend::Failure> {
+            let stat = std::fs::read_to_string("/proc/self/stat")?;
+            let fields = stat
+                .rsplit_once(')')
+                .ok_or("Missing stat fields")?
+                .1
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            Ok(fields[11].parse::<u64>()? + fields[12].parse::<u64>()?)
+        }
+        let clock = std::process::Command::new("getconf")
+            .arg("CLK_TCK")
+            .output()?;
+        let hz: f64 = std::str::from_utf8(&clock.stdout)?.trim().parse()?;
+        let start = Instant::now();
+        let ticks = cpu_ticks()?;
+        wait(|| start.elapsed() >= Duration::from_secs(30))?;
+        eprintln!(
+            "Idle CPU over 30 seconds {:.2}% of one core",
+            (cpu_ticks()? - ticks) as f64 / hz / start.elapsed().as_secs_f64() * 100.
+        );
+        let disk = std::process::Command::new("du")
+            .args(["-sk"])
+            .arg(glib::user_data_dir().join("matrix-native-dev"))
+            .output()?;
+        eprintln!(
+            "Account data KiB {}",
+            String::from_utf8_lossy(&disk.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap_or("unknown")
+        );
+    }
+    buffer.set_text("Native send smoke test");
+    get("send-message")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    wait(|| buffer.char_count() == 0)?;
+    let server = format!("http://127.0.0.1:{}", env::var("MATRIX_TEST_PORT")?);
+    runtime.block_on(async {
+        let peer = session::login(
+            server,
+            env::var("MATRIX_TEST_USER")?,
+            env::var("MATRIX_TEST_PASSWORD")?,
+            false,
+            false,
+            None,
+        )
+        .await?;
+        use matrix_sdk_ui::timeline::RoomExt;
+        let room_id = matrix_sdk::ruma::RoomId::parse(env::var("MATRIX_TEST_ROOM")?)?;
+        tokio::time::timeout(Duration::from_secs(35), async {
+            loop {
+                peer.client
+                    .sync_once(matrix_sdk::config::SyncSettings::default())
+                    .await?;
+                if let Some(room) = peer.client.get_room(&room_id) {
+                    let timeline = room.timeline().await?;
+                    timeline.paginate_backwards(12).await?;
+                    if timeline
+                        .items()
+                        .await
+                        .iter()
+                        .filter_map(|i| i.as_event())
+                        .any(|e| {
+                            e.content()
+                                .as_message()
+                                .is_some_and(|m| m.body() == "Native send smoke test")
+                        })
+                    {
+                        let thread_id =
+                            matrix_sdk::ruma::EventId::parse(env::var("MATRIX_TEST_EVENT")?)?;
+                        let thread = room
+                            .timeline_builder()
+                            .with_focus(matrix_sdk_ui::timeline::TimelineFocus::Thread {
+                                thread_id: thread_id.clone(),
+                            })
+                            .build()
+                            .await?;
+                        thread.paginate_backwards(20).await?;
+                        assert!(
+                            thread
+                                .items()
+                                .await
+                                .iter()
+                                .filter_map(|i| i.as_event())
+                                .any(|event| event.content().thread_root().as_ref()
+                                    == Some(&thread_id)
+                                    && event.content().as_message().is_some_and(
+                                        |m| m.body() == "A reply from the thread pane"
+                                    ))
+                        );
+                        break;
+                    }
+                }
+            }
+            Ok::<_, backend::Failure>(())
+        })
+        .await
+        .map_err(|_| "The second device did not see the main chat message")??;
+        peer.remove().await
+    })?;
+    wait(|| {
+        notices.borrow().iter().any(|note| {
+            note.child_value(1)
+                .str()
+                .is_some_and(|id| id.starts_with("@peer:localhost/"))
+        })
+    })?;
+    let received = notices.borrow();
+    let note = received
+        .iter()
+        .find(|n| {
+            n.child_value(1)
+                .str()
+                .is_some_and(|id| id.starts_with("@peer:localhost/"))
+        })
+        .unwrap();
+    let fields = glib::VariantDict::new(Some(&note.child_value(2)));
+    assert!(!fields.contains("body"));
+    assert_eq!(
+        fields.lookup::<String>("default-action")?.as_deref(),
+        Some("app.open-event")
+    );
+    let target = fields
+        .lookup::<(String, String, String)>("default-action-target")?
+        .ok_or("Missing notification target")?;
+    assert_eq!(target.0, "@peer:localhost");
+    assert_eq!(target.1, env::var("MATRIX_TEST_ROOM")?);
+    assert_eq!(
+        received
+            .iter()
+            .filter(|n| n.child_value(1) == note.child_value(1))
+            .count(),
+        1
+    );
+    drop(received);
+    if env::var_os("MATRIX_TEST_HISTORY").is_some() {
+        win.present();
+        wait(|| win.is_active())?;
+        let scroll = messages
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+            .unwrap()
+            .vadjustment();
+        scroll.set_value(scroll.upper());
+        wait(|| scroll.upper() - scroll.value() - scroll.page_size() < 24.)?;
+        let verify_read = runtime.spawn(async move {
+            use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType};
+            let peer = session::login(
+                format!("http://127.0.0.1:{}", env::var("MATRIX_TEST_PORT")?),
+                "peer".into(),
+                env::var("MATRIX_TEST_SECOND_PASSWORD")?,
+                false,
+                false,
+                None,
+            )
+            .await?;
+            peer.client.sync_once(Default::default()).await?;
+            let room = peer
+                .client
+                .get_room(&matrix_sdk::ruma::RoomId::parse(env::var(
+                    "MATRIX_TEST_ROOM",
+                )?)?)
+                .ok_or("Missing room on receipt observer")?;
+            let id = room
+                .send(
+                    matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
+                        "Read receipt check",
+                    ),
+                )
+                .await?
+                .response
+                .event_id;
+            let user = matrix_sdk::ruma::user_id!("@probe:localhost");
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    peer.client
+                        .sync_once(
+                            matrix_sdk::config::SyncSettings::default()
+                                .timeout(Duration::from_secs(1)),
+                        )
+                        .await?;
+                    for thread in [ReceiptThread::Unthreaded, ReceiptThread::Main] {
+                        if room
+                            .load_user_receipt(ReceiptType::Read, &thread, user)
+                            .await?
+                            .is_some_and(|(e, _)| e == id)
+                        {
+                            return Ok::<_, backend::Failure>(());
+                        }
+                    }
+                }
+            })
+            .await
+            .map_err(|_| "Peer never observed public read receipt for the live message")??;
+            peer.remove().await?;
+            Ok::<_, backend::Failure>(id)
+        });
+        wait(|| verify_read.is_finished())?;
+        let id = runtime.block_on(verify_read)??;
+        assert!(!notices.borrow().iter().any(|note| {
+            note.child_value(1)
+                .str()
+                .is_some_and(|s| s.starts_with("@probe:localhost/") && s.ends_with(id.as_str()))
+        }));
+    }
+
+    if scale == 1 {
+        group_name.set_text("Work");
+        get("group-create")
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        wait(|| widget(root, "room-group-Work").is_some())?;
+        let src = get("room-group-Work")
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .filter_map(Result::ok)
+            .find_map(|c| c.downcast::<gtk::DragSource>().ok())
+            .ok_or("Missing group drag source")?;
+        let dest = get("room-group-Research")
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .filter_map(Result::ok)
+            .find_map(|c| c.downcast::<gtk::DropTarget>().ok())
+            .ok_or("Missing group drop target")?;
+        assert!(
+            src.emit_by_name::<Option<gtk::gdk::ContentProvider>>("prepare", &[&0., &0.])
+                .is_some()
+        );
+        assert!(dest.emit_by_name::<bool>(
+            "drop",
+            &[
+                &glib::BoxedValue("matrix-native-sidebar".to_value()),
+                &0.,
+                &0.
+            ]
+        ));
+        get("room-order")
+            .downcast::<gtk::DropDown>()
+            .unwrap()
+            .set_selected(2);
+        get("rooms-unread-only")
+            .downcast::<gtk::CheckButton>()
+            .unwrap()
+            .set_active(true);
+        let dir = glib::user_data_dir().join("matrix-native-dev/preferences.sqlite3");
+        wait(|| {
+            rusqlite::Connection::open(&dir)
+                .ok()
+                .and_then(|db| {
+                    db.query_row(
+                        "SELECT value FROM preferences WHERE key='sidebar'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                })
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .is_some_and(|v| {
+                    v["unread_only"] == true && v["sort"] == 2 && v["groups"][0]["name"] == "Work"
+                })
+        })?;
+        let restored = adw::OverlaySplitView::new();
+        let state = Rc::new(RefCell::new(State::default()));
+        let open: search::Open = Rc::new(|_, _| {});
+        let status = gtk::Label::new(None);
+        sidebar::install(
+            &restored,
+            state.clone(),
+            open.clone(),
+            runtime.clone(),
+            &status,
+            avatars::Avatars::new(runtime.clone()),
+        );
+        let restored_root = restored.upcast_ref::<gtk::Widget>();
+        let restored_order = widget(restored_root, "room-order")
+            .unwrap()
+            .downcast::<gtk::DropDown>()
+            .unwrap();
+        wait(|| restored_order.selected() == 2)?;
+        assert!(
+            widget(restored_root, "rooms-unread-only")
+                .unwrap()
+                .downcast::<gtk::CheckButton>()
+                .unwrap()
+                .is_active()
+        );
+        let items = widget(restored_root, "room-list")
+            .unwrap()
+            .downcast::<gtk::ListView>()
+            .unwrap()
+            .model()
+            .unwrap();
+        assert!(
+            items
+                .item(0)
+                .and_downcast::<gtk::StringObject>()
+                .unwrap()
+                .string()
+                .ends_with("Work")
+        );
+        for name in [
+            "autostart-toggle",
+            "notification-previews",
+            "background-toggle",
+        ] {
+            get(name)
+                .downcast::<gtk::CheckButton>()
+                .unwrap()
+                .set_active(true);
+        }
+        let host = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let new_win = gtk::ApplicationWindow::new(&app);
+        let _notify = desktop::install(
+            &new_win,
+            &host,
+            state.clone(),
+            open.clone(),
+            runtime.clone(),
+            &status,
+            false,
+        );
+        for name in [
+            "autostart-toggle",
+            "notification-previews",
+            "background-toggle",
+        ] {
+            assert!(
+                widget(host.upcast_ref(), name)
+                    .unwrap()
+                    .downcast::<gtk::CheckButton>()
+                    .unwrap()
+                    .is_active()
+            );
+            get(name)
+                .downcast::<gtk::CheckButton>()
+                .unwrap()
+                .set_active(false);
+        }
+        if env::var_os("MATRIX_TEST_PORTAL_DENIAL").is_some() {
+            let portal_host = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let _notify = desktop::install(
+                &new_win,
+                &portal_host,
+                state,
+                open,
+                runtime.clone(),
+                &status,
+                true,
+            );
+            let toggle = widget(portal_host.upcast_ref(), "background-toggle")
+                .unwrap()
+                .downcast::<gtk::CheckButton>()
+                .unwrap();
+            toggle.set_active(true);
+            wait(|| !toggle.is_active() && status.text().contains("declined"))?;
+            assert!(
+                glib::user_runtime_dir()
+                    .join("background-request-seen")
+                    .is_file()
+            );
+        }
+        new_win.destroy();
+    }
+
+    gtk::gio::bus_unown_name(owner);
+    bus.unregister_object(registration)?;
+    win.close();
+    Ok(())
+}

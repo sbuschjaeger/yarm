@@ -38,17 +38,20 @@ fn char_offset(text: &str, utf16: usize) -> Option<i32> {
 pub fn install(buffer: &sourceview5::Buffer, host: &gtk::Box, runtime: Arc<Runtime>) {
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let toggle = gtk::CheckButton::with_label("Check grammar with LanguageTool");
+    toggle.set_widget_name("grammar-toggle");
     panel.append(&toggle);
     let endpoint = gtk::Entry::builder()
         .text("http://127.0.0.1:8081/v2/check")
         .placeholder_text("LanguageTool endpoint")
         .build();
+    endpoint.set_widget_name("grammar-endpoint");
     panel.append(&endpoint);
     let remote = gtk::CheckButton::with_label(
         "Allow sending unsent drafts to this external service outside Matrix encryption",
     );
     panel.append(&remote);
     let results = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    results.set_widget_name("grammar-results");
     panel.append(&results);
     let expander = gtk::Expander::builder()
         .label("Grammar")

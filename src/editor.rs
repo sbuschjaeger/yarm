@@ -56,6 +56,7 @@ pub fn configure(
         options.append(&select);
     }
     let suggestions = gtk::DropDown::from_strings(&[]);
+    suggestions.set_widget_name("emoji-suggestions");
     suggestions.set_visible(false);
     conversation.append(&suggestions);
     container.append(&options);

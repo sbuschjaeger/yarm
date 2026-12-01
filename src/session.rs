@@ -126,12 +126,17 @@ fn secret_store(id: Uuid, credential: &Credential) -> Result<(), Failure> {
     Ok(())
 }
 
-async fn open(server: &str, path: &Path, key: &str, resolved: bool) -> Result<Client, Failure> {
-    let builder = Client::builder()
+fn client_builder() -> matrix_sdk::ClientBuilder {
+    Client::builder()
         .with_threading_support(matrix_sdk::ThreadingSupport::Enabled {
             with_subscriptions: false,
         })
-        .handle_refresh_tokens();
+        .request_config(matrix_sdk::config::RequestConfig::short_retry())
+        .handle_refresh_tokens()
+}
+
+async fn open(server: &str, path: &Path, key: &str, resolved: bool) -> Result<Client, Failure> {
+    let builder = client_builder();
     let builder = if resolved {
         builder.homeserver_url(server)
     } else {
@@ -223,11 +228,7 @@ pub async fn login(
         let client = if persist {
             open(&server, &path, &key, false).await?
         } else {
-            Client::builder()
-                .with_threading_support(matrix_sdk::ThreadingSupport::Enabled {
-                    with_subscriptions: false,
-                })
-                .handle_refresh_tokens()
+            client_builder()
                 .server_name_or_homeserver_url(&server)
                 .build()
                 .await?
@@ -611,6 +612,23 @@ mod tests {
             crate::media::download(&second.client, &request).await?,
             payload
         );
+        let large = second
+            .client
+            .media()
+            .upload(
+                &mime::APPLICATION_OCTET_STREAM,
+                vec![0; 32 * 1024 * 1024 + 1],
+                None,
+            )
+            .await?;
+        let large_request = matrix_sdk::media::MediaRequestParameters {
+            source: matrix_sdk::ruma::events::room::MediaSource::Plain(large.content_uri),
+            format: matrix_sdk::media::MediaFormat::File,
+        };
+        let rejected = crate::media::download(&second.client, &large_request)
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.to_string(), "Download exceeds 32 MiB");
         async fn indexed(
             client: &Client,
             word: &str,

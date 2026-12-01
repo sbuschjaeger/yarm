@@ -11,6 +11,7 @@ use tokio::{runtime::Runtime, sync::Semaphore};
 
 struct Row {
     day: Option<String>,
+    continuation: bool,
     item: Arc<TimelineItem>,
     room: Room,
 }
@@ -53,6 +54,8 @@ pub fn new(
         let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
         row.append(
             &gtk::Label::builder()
+                .max_width_chars(62)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
                 .wrap(true)
                 .xalign(0.)
                 .selectable(true)
@@ -76,7 +79,7 @@ pub fn new(
         let avatar = adw::Avatar::new(36, None, true);
         avatar.set_valign(gtk::Align::Start);
         line.append(&avatar);
-        row.set_hexpand(true);
+        row.set_halign(gtk::Align::Start);
         row.set_spacing(6);
         line.append(&row);
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -105,9 +108,10 @@ pub fn new(
             event.content(),
             matrix_sdk_ui::timeline::TimelineItemContent::MsgLike(_)
         );
-        avatar.set_visible(message);
-        line.set_margin_top(if message { 8 } else { 1 });
-        line.set_margin_bottom(if message { 8 } else { 1 });
+        avatar.set_visible(message && !row.continuation);
+        line.set_margin_start(if row.continuation { 66 } else { 18 });
+        line.set_margin_top(if message && !row.continuation { 9 } else { 1 });
+        line.set_margin_bottom(if message { 3 } else { 1 });
         if message {
             line.remove_css_class("dim-label");
         } else {
@@ -127,8 +131,18 @@ pub fn new(
             })
         });
         let widget = line.last_child().unwrap();
+        for (class, enabled) in [
+            ("message-bubble", message),
+            ("outgoing", message && event.is_own()),
+        ] {
+            if enabled {
+                widget.add_css_class(class);
+            } else {
+                widget.remove_css_class(class);
+            }
+        }
         let label = widget.first_child().and_downcast::<gtk::Label>().unwrap();
-        label.set_markup(&actions::render(event));
+        label.set_markup(&actions::render(event, row.continuation));
         let replies = widget.last_child().and_downcast::<gtk::Button>().unwrap();
         replies.set_visible(false);
         if show_threads
@@ -252,6 +266,19 @@ pub fn update(
             let today = date(item);
             let previous = (start + offset).checked_sub(1).and_then(|i| date(&next[i]));
             glib::BoxedAnyObject::new(Row {
+                continuation: today == previous
+                    && (start + offset)
+                        .checked_sub(1)
+                        .and_then(|i| next[i].as_event())
+                        .zip(item.as_event())
+                        .is_some_and(|(a, b)| {
+                            a.sender() == b.sender()
+                                && a.content().as_message().is_some()
+                                && b.content().as_message().is_some()
+                                && u64::from(a.timestamp().get())
+                                    .abs_diff(u64::from(b.timestamp().get()))
+                                    < 300_000
+                        }),
                 day: today
                     .filter(|v| Some(v) != previous.as_ref())
                     .map(|v| v.to_string()),

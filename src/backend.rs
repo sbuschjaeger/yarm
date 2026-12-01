@@ -263,3 +263,6 @@ pub async fn watch(room: Room, generation: u64, target: Option<Focus>, mut outpu
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -67,7 +67,7 @@ def run(executable, args):
                       sso=dict(client_whitelist=["http://127.0.0.1:", "http://localhost:"]),
                       listeners=[dict(port=port, type="http", bind_addresses=["127.0.0.1"],
                                       resources=[dict(names=["client"])])],
-                      enable_registration=True, enable_registration_without_verification=True,
+                      max_upload_size="40M", enable_registration=True, enable_registration_without_verification=True,
                       trusted_key_servers=[], federation_domain_whitelist=[], report_stats=False,
                       rc_login={key: dict(per_second=50, burst_count=100)
                                 for key in ("address", "account", "failed_attempts")},
@@ -99,6 +99,10 @@ def run(executable, args):
                                                auth={"type": "m.login.dummy"}))["access_token"]
             api(base, f"rooms/{room}/invite", {"user_id": "@peer:localhost"}, token)
             api(base, f"rooms/{room}/join", {}, peer)
+            if os.environ.get("MATRIX_TEST_HISTORY"):
+                for seq in range(32):
+                    api(base, f"rooms/{room}/send/m.room.message/history-{seq}",
+                        dict(msgtype="m.text", body="feasibility review" if seq == 31 else f"Earlier conversation {seq}"), peer, "PUT")
             if preview:
                 from io import BytesIO
                 from PIL import Image, ImageDraw
@@ -163,6 +167,24 @@ def run(executable, args):
                        MATRIX_TEST_QUERY="feasibility", MATRIX_TEST_SECOND_PASSWORD=peer_password,
                        XDG_DATA_HOME=str(Path(directory, "app-data")),
                        XDG_CONFIG_HOME=directory, XDG_CACHE_HOME=directory)
+            # The outage test owns this second process so it can stop and restart it.
+            if total == 1 and (not any("::" in arg for arg in args) or any("independent_servers" in arg for arg in args)):
+                other = Path(directory, "secondary")
+                other.mkdir()
+                subprocess.run(["synapse_homeserver", "--server-name", "secondary.test",
+                                "--config-path", "homeserver.yaml", "--generate-config", "--report-stats=no"],
+                               cwd=other, check=True, stdout=subprocess.DEVNULL)
+                secondary_config = other / "homeserver.yaml"
+                cfg = yaml.safe_load(secondary_config.read_text())
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    secondary_port = sock.getsockname()[1]
+                cfg.update(listeners=[dict(port=secondary_port, type="http", bind_addresses=["127.0.0.1"],
+                                           resources=[dict(names=["client"])])],
+                           enable_registration=True, enable_registration_without_verification=True,
+                           trusted_key_servers=[], federation_domain_whitelist=[])
+                secondary_config.write_text(yaml.safe_dump(cfg))
+                env.update(MATRIX_TEST_SECOND_DIR=str(other), MATRIX_TEST_SECOND_PORT=str(secondary_port))
             subprocess.run([executable, *args], env=env, check=True, timeout=240)
         finally:
             cas.shutdown()

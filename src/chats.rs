@@ -22,7 +22,12 @@ impl Chats {
     pub fn new(empty: impl Fn() + 'static) -> Self {
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         bar.add_css_class("chat-tabs");
-        let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let tabs = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .accessible_role(gtk::AccessibleRole::TabList)
+            .build();
+        tabs.update_property(&[gtk::accessible::Property::Label("Open chats")]);
         tabs.set_widget_name("chat-tabs");
         let scroll = gtk::ScrolledWindow::builder()
             .child(&tabs)
@@ -59,6 +64,9 @@ impl Chats {
         let mut existing = None;
         for (r, tab) in entries.iter() {
             tab.remove_css_class("active-chat");
+            if let Some(pick) = tab.first_child() {
+                pick.update_state(&[gtk::accessible::State::Selected(Some(false))]);
+            }
             if r.room_id() == room.room_id() && r.client().user_id() == room.client().user_id() {
                 existing = Some(tab.clone());
             }
@@ -74,9 +82,11 @@ impl Chats {
                 .max_width_chars(23)
                 .build();
             let pick = gtk::Button::builder()
+                .accessible_role(gtk::AccessibleRole::Tab)
                 .child(&text)
                 .tooltip_text(format!("{} · {owner}", room_name(room)))
                 .build();
+            pick.update_property(&[gtk::accessible::Property::Label(&title)]);
             pick.add_css_class("flat");
             tab.append(&pick);
             pick.connect_clicked(glib::clone!(
@@ -104,6 +114,42 @@ impl Chats {
             tab
         });
         tab.add_css_class("active-chat");
+        if let Some(pick) = tab.first_child() {
+            pick.update_state(&[gtk::accessible::State::Selected(Some(true))]);
+        }
+    }
+    pub fn install_shortcuts(&self, window: &gtk::ApplicationWindow) {
+        let app = window.application().unwrap();
+        for (name, shortcut, step) in [
+            ("previous-chat", "<Control>Page_Up", -1isize),
+            ("next-chat", "<Control>Page_Down", 1),
+            ("close-chat", "<Control>w", 0),
+        ] {
+            let action = gtk::gio::SimpleAction::new(name, None);
+            action.connect_activate(glib::clone!(
+                #[strong(rename_to=chats)]
+                self,
+                move |_, _| {
+                    let entries = chats.entries.borrow();
+                    let Some(index) = entries
+                        .iter()
+                        .position(|(_, t)| t.has_css_class("active-chat"))
+                    else {
+                        return;
+                    };
+                    let next = (index as isize + step).rem_euclid(entries.len() as isize) as usize;
+                    let (room, tab) = entries[next].clone();
+                    drop(entries);
+                    if step == 0 {
+                        chats.close(&tab);
+                    } else {
+                        chats.activate(room);
+                    }
+                }
+            ));
+            window.add_action(&action);
+            app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
+        }
     }
     fn close(&self, tab: &gtk::Box) {
         let active = tab.has_css_class("active-chat");

@@ -34,14 +34,16 @@ pub(super) fn install(
     open: Open,
     runtime: Arc<Runtime>,
     status: &gtk::Label,
+    flatpak: bool,
 ) -> Notify {
     let app = window.application().unwrap();
     let row = gtk::Box::new(gtk::Orientation::Vertical, 12);
     let background = gtk::CheckButton::with_label("Keep syncing after close");
     background.set_widget_name("background-toggle");
     let autostart = gtk::CheckButton::with_label("Start at login");
+    autostart.set_widget_name("autostart-toggle");
     let previews = gtk::CheckButton::with_label("Notification previews");
-    let flatpak = std::path::Path::new("/.flatpak-info").exists();
+    previews.set_widget_name("notification-previews");
     background.set_active(preference_file("background").exists());
     autostart.set_active(if flatpak {
         preference_file("autostart").exists()
@@ -73,6 +75,8 @@ pub(super) fn install(
     row.append(&quit);
     host.append(&row);
     let permitted = Rc::new(Cell::new(false));
+    let revision = Rc::new(Cell::new(0u64));
+    let applying = Rc::new(Cell::new(false));
     let configure = Rc::new(glib::clone!(
         #[strong]
         background,
@@ -83,6 +87,11 @@ pub(super) fn install(
         #[strong]
         status,
         move || {
+            if applying.get() {
+                return;
+            }
+            let generation = revision.get() + 1;
+            revision.set(generation);
             let bg = background.is_active();
             let auto = autostart.is_active();
             permitted.set(false);
@@ -122,12 +131,30 @@ pub(super) fn install(
                 background,
                 #[strong]
                 permitted,
+                #[strong]
+                autostart,
+                #[strong]
+                applying,
+                #[strong]
+                revision,
                 async move {
-                    match task.await {
-                        Ok(Ok(r)) if r.run_in_background() && bg && background.is_active() => {
-                            permitted.set(true)
-                        }
-                        _ => status.set_text("Background permission unavailable or denied"),
+                    let result = task.await;
+                    if generation != revision.get() {
+                        return;
+                    }
+                    let (allow_bg, allow_auto) = match result {
+                        Ok(Ok(response)) => (response.run_in_background(), response.auto_start()),
+                        _ => (false, false),
+                    };
+                    permitted.set(bg && allow_bg);
+                    applying.set(true);
+                    background.set_active(bg && allow_bg);
+                    autostart.set_active(auto && allow_auto);
+                    applying.set(false);
+                    if (bg && !allow_bg) || (auto && !allow_auto) {
+                        status.set_text(
+                            "The desktop declined the background or start-at-login request",
+                        );
                     }
                 }
             ));

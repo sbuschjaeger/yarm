@@ -16,6 +16,8 @@ struct Layout {
     // Account ID -> ordered room IDs per group.
     placements: BTreeMap<String, BTreeMap<String, (String, i64)>>,
     sort: u32,
+    #[serde(default)]
+    unread_only: bool,
 }
 impl Layout {
     fn placement(&self, room: &Room) -> (String, i64) {
@@ -94,6 +96,8 @@ pub(super) fn install(
         "Alphabetical",
         "Unread first",
     ]);
+    sort.set_widget_name("room-order");
+    unread.set_widget_name("rooms-unread-only");
     tools.append(&sort);
     let model = gtk::StringList::new(&[]);
     let selection = gtk::SingleSelection::new(Some(model.clone()));
@@ -308,6 +312,7 @@ pub(super) fn install(
         line.append(&label);
         let badge = gtk::Label::new(None);
         badge.add_css_class("unread-count");
+        badge.set_valign(gtk::Align::Center);
         line.append(&badge);
         let edit = gtk::MenuButton::builder()
             .icon_name("document-edit-symbolic")
@@ -342,6 +347,7 @@ pub(super) fn install(
             line.set_tooltip_text(None);
             match rows.borrow().get(item.position() as usize) {
                 Some(Row::Room(room)) => {
+                    line.set_widget_name("room-item");
                     let name = room_name(room);
                     avatar.set_text(Some(&name));
                     let weak = item.downgrade();
@@ -354,27 +360,38 @@ pub(super) fn install(
                     label.remove_css_class("heading");
                     let offline = caption.ends_with("\noffline");
                     line.set_opacity(if offline { 0.52 } else { 1.0 });
+                    let count = room.num_unread_messages();
+                    let mentions = room.num_unread_mentions();
+                    let unread = count > 0 || mentions > 0 || room.is_marked_unread();
                     let owner = room.client().user_id().unwrap().to_string();
                     label.set_markup(&format!(
-                        "{}\n<small>{}{}</small>",
+                        "<span weight=\"{}\">{}</span>\n<span size=\"small\" alpha=\"80%\">{}{}</span>",
+                        if unread { "bold" } else { "medium" },
                         glib::markup_escape_text(&name),
                         glib::markup_escape_text(&owner),
                         if offline { " · Offline" } else { "" }
                     ));
-                    let count = room.num_unread_messages();
-                    let mentions = room.num_unread_mentions();
-                    if count > 0 || mentions > 0 {
-                        badge.set_text(&if mentions > 0 {
-                            format!("@{mentions}")
+                    if unread {
+                        let amount = if mentions > 0 { mentions } else { count };
+                        let value = match amount {
+                            0 => "•".to_owned(),
+                            1..=99 => amount.to_string(),
+                            _ => "99+".to_owned(),
+                        };
+                        if mentions > 0 {
+                            badge.add_css_class("mention");
+                            badge.set_text(&format!("@{value}"));
                         } else {
-                            count.to_string()
-                        });
+                            badge.remove_css_class("mention");
+                            badge.set_text(&value);
+                        }
                         badge.set_visible(true);
                     }
                     line.set_tooltip_text(Some(&caption));
                     edit.set_visible(false);
                 }
                 Some(Row::Header(group)) => {
+                    line.set_widget_name(&format!("room-group-{group}"));
                     avatar.set_visible(false);
                     edit.set_visible(!group.is_empty());
                     label.add_css_class("heading");
@@ -427,14 +444,18 @@ pub(super) fn install(
         #[strong]
         sort,
         #[strong]
+        unread,
+        #[strong]
         layout,
         #[strong]
         refresh,
         async move {
             if let Ok(value) = ready.await {
                 let mode = value.sort;
+                let unread_only = value.unread_only;
                 *layout.borrow_mut() = value;
                 sort.set_selected(mode);
+                unread.set_active(unread_only);
                 refresh();
             }
             side.set_sensitive(true);
@@ -457,8 +478,13 @@ pub(super) fn install(
     ));
     unread.connect_toggled(glib::clone!(
         #[strong]
-        refresh,
-        move |_| refresh()
+        layout,
+        #[strong]
+        save,
+        move |w| {
+            layout.borrow_mut().unread_only = w.is_active();
+            save();
+        }
     ));
     list.connect_activate(glib::clone!(
         #[strong]

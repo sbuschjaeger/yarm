@@ -10,4 +10,18 @@ control="$XDG_RUNTIME_DIR/keyring"
 mkdir -m 700 -p "$control"
 printf 'disposable-test' | gnome-keyring-daemon --unlock --components=secrets --control-directory="$control" >/dev/null
 export GNOTIFICATION_BACKEND=gtk
-exec "$@"
+if [ -n "${MATRIX_TEST_A11Y:-}" ]; then
+    export AT_SPI_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
+    export GTK_A11Y=atspi
+    /usr/lib/at-spi2-registryd &
+    gdbus wait --session --timeout=10 org.a11y.atspi.Registry
+fi
+if [ -n "${MATRIX_TEST_PORTAL_DENIAL:-}" ]; then
+    /usr/bin/python3 tests/deny-background.py &
+    portal_pid=$!
+    trap 'kill "$portal_pid" 2>/dev/null || true' EXIT
+    gdbus wait --session --timeout=10 org.freedesktop.portal.Desktop
+    "$@"
+else
+    exec "$@"
+fi

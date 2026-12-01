@@ -13,15 +13,18 @@
   background-color: alpha(@accent_bg_color, 0.18);
   color: inherit;
 }
-#timeline row {
+#thread-messages, #thread-messages row { background-color: transparent; }
+#thread-messages row, #timeline row {
   padding: 0;
 }
 
 .unread-count {
-  background-color: @accent_bg_color;
-  color: @accent_fg_color;
+  background-color: alpha(@accent_bg_color, 0.16);
+  color: @accent_color;
+  min-width: 16px;
+  min-height: 18px;
   border-radius: 100px;
-  padding: 1px 7px;
+  padding: 0 4px;
   font-size: 0.85em;
   font-weight: bold;
 }
@@ -50,3 +53,24 @@
 .chat-tab.active-chat { background-color: alpha(@accent_bg_color, 0.24); }
 
 #thread-pane { padding: 10px; }
+
+.unread-count.mention { background-color: @accent_bg_color; color: @accent_fg_color; }
+.chat-tab button { min-height: 24px; padding: 2px 6px; }
+.chat-tab button.image-button { min-width: 22px; padding: 2px; }
+
+.room-toolbar {
+  padding: 6px 12px;
+  border-bottom: 1px solid alpha(@window_fg_color, 0.09);
+}
+.message-bubble {
+  padding: 7px 11px;
+  border-radius: 13px;
+  background-color: alpha(@window_fg_color, 0.055);
+  border: 1px solid alpha(@window_fg_color, 0.09);
+}
+.message-bubble.outgoing {
+  background-color: alpha(@accent_bg_color, 0.105);
+  border-color: alpha(@accent_bg_color, 0.20);
+}
+
+#composer, #composer text { color: @window_fg_color; caret-color: @window_fg_color; }

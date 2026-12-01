@@ -69,11 +69,23 @@ fn confirm(
         .build();
     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
     dialog.add_button("Send", gtk::ResponseType::Accept);
-    dialog.content_area().append(&gtk::Label::new(Some(&names)));
+    let body = dialog.content_area();
+    body.set_spacing(12);
+    body.set_margin_start(18);
+    body.set_margin_end(18);
+    body.set_margin_top(12);
+    body.set_margin_bottom(16);
+    body.append(
+        &gtk::Label::builder()
+            .label(&names)
+            .xalign(0.)
+            .wrap(true)
+            .build(),
+    );
     let caption = gtk::Entry::builder()
         .placeholder_text("Optional caption")
         .build();
-    dialog.content_area().append(&caption);
+    body.append(&caption);
     let parent = window.clone();
     glib::spawn_future_local(async move {
         let response = dialog.run_future().await;

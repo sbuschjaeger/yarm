@@ -210,7 +210,7 @@ pub(super) fn install(
                     let remote = event.event_id().map(ToOwned::to_owned);
                     let input = text.text().to_string();
                     if action == 3 {
-                        if let Some(id) = remote {
+                        if let Some(id) = event.content().thread_root().or(remote) {
                             open(room, Some(Focus::Thread(id)));
                         }
                         return;

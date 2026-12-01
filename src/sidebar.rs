@@ -42,7 +42,7 @@ pub(super) struct Sidebar {
     pub forget: Rc<dyn Fn(&str)>,
 }
 pub(super) fn install(
-    pane: &gtk::Paned,
+    pane: &adw::OverlaySplitView,
     state: Rc<RefCell<State>>,
     open: Open,
     runtime: Arc<Runtime>,
@@ -54,32 +54,12 @@ pub(super) fn install(
         .placeholder_text("Find a room")
         .build();
     side.add_css_class("sidebar");
-    pane.set_position(285);
-    pane.set_resize_start_child(false);
-    pane.set_shrink_start_child(false);
     let bar = gtk::HeaderBar::new();
     bar.set_show_title_buttons(false);
     bar.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
-    let account_switch = gtk::MenuButton::builder()
-        .label("All accounts")
-        .tooltip_text("Switch account or server")
-        .build();
-    let account_face = adw::Avatar::new(26, None, true);
-    let account_title = gtk::Label::builder()
-        .label("All accounts")
-        .ellipsize(gtk::pango::EllipsizeMode::End)
-        .max_width_chars(17)
-        .build();
-    account_title.add_css_class("heading");
-    let switch_label = gtk::Box::new(gtk::Orientation::Horizontal, 7);
-    switch_label.append(&account_face);
-    switch_label.append(&account_title);
-    switch_label.append(&gtk::Image::from_icon_name("pan-down-symbolic"));
-    account_switch.set_child(Some(&switch_label));
-    account_switch.add_css_class("flat");
-    account_switch.set_widget_name("account-switcher");
-    let scope = Rc::new(RefCell::new(None::<String>));
-    bar.pack_start(&account_switch);
+    let title = gtk::Label::new(Some("Rooms"));
+    title.add_css_class("title-3");
+    bar.pack_start(&title);
     let tools = gtk::Box::new(gtk::Orientation::Vertical, 6);
     tools.set_margin_top(8);
     tools.set_margin_bottom(8);
@@ -129,7 +109,7 @@ pub(super) fn install(
             .vexpand(true)
             .build(),
     );
-    pane.set_start_child(Some(&side));
+    pane.set_sidebar(Some(&side));
     let layout = Rc::new(RefCell::new(Layout::default()));
     let rows = Rc::new(RefCell::new(Vec::new()));
     state.borrow_mut().select_sidebar_room = Some(Rc::new(glib::clone!(
@@ -156,23 +136,8 @@ pub(super) fn install(
         rows,
         #[strong]
         selection,
-        #[strong]
-        scope,
-        #[strong]
-        account_title,
-        #[strong]
-        account_face,
         move || {
             let mut state = state.borrow_mut();
-            if scope
-                .borrow()
-                .as_ref()
-                .is_some_and(|id| !state.accounts.contains_key(id))
-            {
-                scope.borrow_mut().take();
-                account_title.set_text("All accounts");
-                account_face.set_text(None);
-            }
             let layout = layout.borrow();
             state.groups = layout
                 .placements
@@ -184,10 +149,6 @@ pub(super) fn install(
                 .collect();
 
             let query = filter.text().to_lowercase();
-            let mut copies = BTreeMap::new();
-            for room in state.rooms.values().flatten() {
-                *copies.entry(room.room_id()).or_insert(0usize) += 1;
-            }
             let mut labels = Vec::new();
             let mut mapped = Vec::new();
             for (group, collapsed) in layout
@@ -210,9 +171,7 @@ pub(super) fn install(
                     .values()
                     .flatten()
                     .filter(|room| {
-                        scope.borrow().as_ref().is_none_or(|id| {
-                            room.client().user_id().is_some_and(|u| u.as_str() == id)
-                        }) && layout.placement(room).0 == group
+                        layout.placement(room).0 == group
                             && (!unread.is_active()
                                 || room.is_marked_unread()
                                 || room.num_unread_messages() > 0)
@@ -246,7 +205,7 @@ pub(super) fn install(
                         "{}{}{}\n{}{}",
                         room_name(room),
                         badge,match room.cached_user_defined_notification_mode(){Some(matrix_sdk::notification_settings::RoomNotificationMode::Mute)=>" · muted",Some(matrix_sdk::notification_settings::RoomNotificationMode::MentionsAndKeywordsOnly)=>" · mentions only",_=>""},
-                        room.client().user_id().unwrap(), if copies.get(room.room_id()).copied().unwrap_or(0)>1 && scope.borrow().is_none() {"\nshared"} else {""}
+                        room.client().user_id().unwrap(), if state.offline.contains(room.client().user_id().unwrap().as_str()) {"\noffline"} else {""}
                     ));
                     mapped.push(Row::Room(room.clone()));
                 }
@@ -332,88 +291,6 @@ pub(super) fn install(
             refresh();
         }
     ));
-    account_switch.set_create_popup_func(glib::clone!(
-        #[strong]
-        account_title,
-        #[strong]
-        account_face,
-        #[strong]
-        open,
-        #[strong]
-        state,
-        #[strong]
-        scope,
-        #[strong]
-        refresh,
-        move |button| {
-            let choices = gtk::Box::new(gtk::Orientation::Vertical, 3);
-            let pop = gtk::Popover::builder().child(&choices).build();
-            for account in
-                std::iter::once(None).chain(state.borrow().accounts.keys().cloned().map(Some))
-            {
-                let title = account.as_deref().unwrap_or("All accounts");
-                let item = gtk::Button::with_label(title);
-                item.add_css_class("flat");
-                choices.append(&item);
-                item.connect_clicked(glib::clone!(
-                    #[strong]
-                    account_title,
-                    #[strong]
-                    account_face,
-                    #[weak]
-                    button,
-                    #[strong]
-                    open,
-                    #[strong]
-                    state,
-                    #[strong]
-                    scope,
-                    #[strong]
-                    refresh,
-                    move |_| {
-                        *scope.borrow_mut() = account.clone();
-                        account_title.set_text(account.as_deref().unwrap_or("All accounts"));
-                        account_face.set_text(account.as_deref());
-                        button.popdown();
-                        refresh();
-                        if let Some(owner) = &account {
-                            let next = {
-                                let s = state.borrow();
-                                if s.selected
-                                    .as_ref()
-                                    .is_some_and(|(active, _)| active == owner)
-                                {
-                                    None
-                                } else {
-                                    s.rooms.get(owner).and_then(|rooms| {
-                                        s.recent
-                                            .iter()
-                                            .filter(|(a, _)| a == owner)
-                                            .find_map(|(_, id)| {
-                                                rooms.iter().find(|r| r.room_id().as_str() == id)
-                                            })
-                                            .or_else(|| rooms.first())
-                                            .cloned()
-                                    })
-                                }
-                            };
-                            if let Some(room) = next {
-                                open(room, None);
-                            }
-                        }
-                    }
-                ));
-            }
-            button.set_popover(Some(&pop));
-            pop.connect_closed(glib::clone!(
-                #[weak]
-                button,
-                move |_| {
-                    glib::idle_add_local_once(move || button.set_popover(gtk::Popover::NONE));
-                }
-            ));
-        }
-    ));
     factory.connect_setup(|_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 9);
@@ -460,6 +337,7 @@ pub(super) fn install(
                 .and_downcast::<gtk::StringObject>()
                 .unwrap()
                 .string();
+            line.set_opacity(1.0);
             label.set_text(&caption);
             line.set_tooltip_text(None);
             match rows.borrow().get(item.position() as usize) {
@@ -474,15 +352,15 @@ pub(super) fn install(
                     });
                     avatar.set_visible(true);
                     label.remove_css_class("heading");
-                    if caption.ends_with("\nshared") {
-                        label.set_markup(&format!(
-                            "{}\n<small>{}</small>",
-                            glib::markup_escape_text(&name),
-                            glib::markup_escape_text(room.client().user_id().unwrap().as_str())
-                        ));
-                    } else {
-                        label.set_text(&name);
-                    }
+                    let offline = caption.ends_with("\noffline");
+                    line.set_opacity(if offline { 0.52 } else { 1.0 });
+                    let owner = room.client().user_id().unwrap().to_string();
+                    label.set_markup(&format!(
+                        "{}\n<small>{}{}</small>",
+                        glib::markup_escape_text(&name),
+                        glib::markup_escape_text(&owner),
+                        if offline { " · Offline" } else { "" }
+                    ));
                     let count = room.num_unread_messages();
                     let mentions = room.num_unread_mentions();
                     if count > 0 || mentions > 0 {

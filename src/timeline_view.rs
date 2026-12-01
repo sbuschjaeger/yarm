@@ -44,6 +44,7 @@ pub(super) fn texture(pixels: image::RgbaImage) -> gdk::MemoryTexture {
 pub fn new(
     runtime: Arc<Runtime>,
     avatars: crate::avatars::Avatars,
+    show_threads: bool,
 ) -> (gtk::ListView, gio::ListStore) {
     let model = gio::ListStore::new::<glib::BoxedAnyObject>();
     let factory = gtk::SignalListItemFactory::new();
@@ -63,6 +64,10 @@ pub fn new(
                 .halign(gtk::Align::Start)
                 .build(),
         );
+        let replies = gtk::Button::builder().halign(gtk::Align::Start).build();
+        replies.add_css_class("flat");
+        replies.add_css_class("accent");
+        row.append(&replies);
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         line.set_margin_start(18);
         line.set_margin_end(18);
@@ -124,7 +129,23 @@ pub fn new(
         let widget = line.last_child().unwrap();
         let label = widget.first_child().and_downcast::<gtk::Label>().unwrap();
         label.set_markup(&actions::render(event));
-        let picture = widget.last_child().and_downcast::<gtk::Picture>().unwrap();
+        let replies = widget.last_child().and_downcast::<gtk::Button>().unwrap();
+        replies.set_visible(false);
+        if show_threads
+            && let Some(summary) = event.content().thread_summary()
+            && summary.num_replies > 0
+            && let Some(id) = event.event_id()
+        {
+            let n = summary.num_replies;
+            replies.set_label(&format!("{n} {}", if n == 1 { "reply" } else { "replies" }));
+            replies.set_action_target_value(Some(&id.as_str().to_variant()));
+            replies.set_action_name(Some("win.open-thread"));
+            replies.set_visible(true);
+        }
+        let picture = replies
+            .prev_sibling()
+            .and_downcast::<gtk::Picture>()
+            .unwrap();
         picture.set_paintable(gdk::Paintable::NONE);
         picture.set_visible(false);
         let Some(MessageType::Image(img)) = event.content().as_message().map(|m| m.msgtype())

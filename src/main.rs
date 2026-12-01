@@ -3,6 +3,7 @@ mod accounts;
 mod actions;
 mod avatars;
 mod backend;
+mod chats;
 mod desktop;
 mod editor;
 mod formatting;
@@ -11,6 +12,7 @@ mod media;
 mod search;
 mod session;
 mod sidebar;
+mod thread_view;
 mod timeline_view;
 mod verification;
 use backend::Update;
@@ -25,6 +27,7 @@ type SelectSidebarRoom = Rc<dyn Fn(&Room)>;
 
 #[derive(Default)]
 struct State {
+    offline: std::collections::BTreeSet<String>,
     select_sidebar_room: Option<SelectSidebarRoom>,
     silenced: std::collections::BTreeSet<String>,
     sliding: BTreeMap<String, Arc<matrix_sdk_ui::room_list_service::RoomListService>>,
@@ -146,15 +149,49 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     settings.append(&login_details);
     let status = gtk::Label::new(None);
     status.set_widget_name("connection-status");
-    let pane = gtk::Paned::new(gtk::Orientation::Horizontal);
+    let pane = adw::OverlaySplitView::builder()
+        .min_sidebar_width(220.)
+        .max_sidebar_width(288.)
+        .sidebar_width_fraction(0.26)
+        .build();
+    pane.set_widget_name("room-navigation");
+    let adaptive = adw::BreakpointBin::builder()
+        .child(&pane)
+        .width_request(320)
+        .height_request(280)
+        .build();
+    let small = adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 700px").unwrap());
+    small.add_setter(&pane, "collapsed", Some(&true.to_value()));
+    adw::prelude::BreakpointBinExt::add_breakpoint(&adaptive, small);
+    let browse = gtk::Button::builder()
+        .icon_name("sidebar-show-symbolic")
+        .tooltip_text("Show rooms")
+        .visible(false)
+        .build();
+    browse.set_widget_name("show-rooms");
+    pane.connect_collapsed_notify(glib::clone!(
+        #[strong]
+        browse,
+        move |p| {
+            browse.set_visible(p.is_collapsed());
+            p.set_show_sidebar(!p.is_collapsed());
+        }
+    ));
+    browse.connect_clicked(glib::clone!(
+        #[weak]
+        pane,
+        move |_| pane.set_show_sidebar(true)
+    ));
     let conversation = gtk::Box::new(gtk::Orientation::Vertical, 6);
     let heading = gtk::Label::builder().xalign(0.).build();
+    heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
     heading.add_css_class("title-3");
     heading.set_text("Matrix");
     let subtitle = gtk::Label::builder()
         .label("Choose a room")
         .xalign(0.)
         .build();
+    subtitle.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     subtitle.add_css_class("dim-label");
     subtitle.add_css_class("caption");
     let room_avatar = adw::Avatar::new(34, Some("Matrix"), true);
@@ -171,6 +208,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     let room_header = gtk::HeaderBar::new();
     room_header.set_show_title_buttons(true);
     room_header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+    room_header.pack_start(&browse);
     room_header.pack_start(&room_avatar);
     room_header.pack_start(&titles);
     room_header.pack_end(&find);
@@ -190,7 +228,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     room_header.pack_end(&info);
 
     let avatars = avatars::Avatars::new(runtime.clone());
-    let (list, model) = timeline_view::new(runtime.clone(), avatars.clone());
+    let (list, model) = timeline_view::new(runtime.clone(), avatars.clone(), true);
     list.set_widget_name("timeline");
     list.update_property(&[gtk::accessible::Property::Label("Room messages")]);
     let scroll = gtk::ScrolledWindow::builder()
@@ -283,8 +321,24 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     send.set_widget_name("send-message");
     compose_row.append(&send);
     conversation.append(&compose_row);
-    pane.set_end_child(Some(&conversation));
-    root.append(&pane);
+    let thread = thread_view::ThreadView::new(&conversation, runtime.clone(), avatars.clone());
+    let thread_size = adw::BreakpointBin::builder()
+        .child(&thread.split)
+        .width_request(280)
+        .height_request(240)
+        .build();
+    let compact_thread =
+        adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 720px").unwrap());
+    compact_thread.add_setter(&thread.split, "collapsed", Some(&true.to_value()));
+    adw::prelude::BreakpointBinExt::add_breakpoint(&thread_size, compact_thread);
+    thread.split.connect_collapsed_notify(|split| {
+        if split.is_collapsed() {
+            split.set_show_sidebar(false);
+        }
+    });
+    pane.set_content(Some(&thread_size));
+    root.append(&adaptive);
+    adaptive.set_vexpand(true);
     settings.append(&status);
     status.set_wrap(true);
     let cancel_login = Rc::new(RefCell::new(None::<tokio::sync::oneshot::Sender<()>>));
@@ -466,6 +520,58 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     let latest = gtk::Button::with_label("Jump to latest");
     latest.set_visible(false);
     conversation.prepend(&latest);
+    let chats = chats::Chats::new(glib::clone!(
+        #[strong]
+        thread,
+        #[strong]
+        state,
+        #[strong]
+        buffer,
+        #[strong]
+        compose_row,
+        #[strong]
+        content_stack,
+        #[strong]
+        model,
+        #[strong]
+        heading,
+        #[strong]
+        subtitle,
+        #[strong]
+        info,
+        #[strong]
+        lock,
+        #[strong]
+        room_avatar,
+        move || {
+            thread.close();
+            let mut s = state.borrow_mut();
+            if let Some((a, r)) = s.selected.take() {
+                s.drafts.insert(
+                    (a, r.room_id().to_string()),
+                    buffer
+                        .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                        .to_string(),
+                );
+            }
+            if let Some(t) = s.watch.take() {
+                t.abort();
+            }
+            s.generation += 1;
+            s.timeline = None;
+            s.events.clear();
+            model.remove_all();
+            buffer.set_text("");
+            compose_row.set_visible(false);
+            content_stack.set_visible_child_name("welcome");
+            heading.set_text("Matrix");
+            subtitle.set_text("Choose a room");
+            info.set_visible(false);
+            lock.set_visible(false);
+            room_avatar.set_custom_image(gtk::gdk::Paintable::NONE);
+            room_avatar.set_text(None);
+        }
+    ));
     let open: search::Open = Rc::new(glib::clone!(
         #[strong]
         state,
@@ -485,7 +591,22 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         compose_row,
         #[strong]
         content_stack,
+        #[strong]
+        pane,
+        #[strong]
+        chats,
+        #[strong]
+        thread,
         move |room: Room, target: Option<backend::Focus>| {
+            if let Some(backend::Focus::Thread(root)) = target {
+                thread.open(room, root);
+                return;
+            }
+            thread.close();
+            chats.select(&room);
+            if pane.is_collapsed() {
+                pane.set_show_sidebar(false);
+            }
             let account = room.client().user_id().unwrap().to_string();
             content_stack.set_visible_child_name("room");
             compose_row.set_visible(true);
@@ -573,6 +694,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             s.watch = Some(runtime.spawn(backend::watch(room, s.generation, target, tx.clone())));
         }
     ));
+    chats.connect(&open);
     latest.connect_clicked(glib::clone!(
         #[strong]
         open,
@@ -596,13 +718,33 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         .default_height(640)
         .child(&toast)
         .build();
+    let show_thread = gtk::gio::SimpleAction::new("open-thread", Some(glib::VariantTy::STRING));
+    show_thread.connect_activate(glib::clone!(
+        #[strong]
+        state,
+        #[strong]
+        thread,
+        move |_, target| {
+            let room = state.borrow().selected.as_ref().map(|(_, r)| r.clone());
+            if let (Some(room), Some(id)) = (
+                room,
+                target.and_then(|v| v.str()).and_then(|s| s.parse().ok()),
+            ) {
+                thread.open(room, id);
+            }
+        }
+    ));
+    window.add_action(&show_thread);
     window.connect_visible_notify(glib::clone!(
         #[strong]
         state,
         #[strong]
         model,
+        #[strong]
+        thread,
         move |window| {
             if !window.is_visible() {
+                thread.close();
                 let mut s = state.borrow_mut();
                 s.generation += 1;
                 if let Some(task) = s.watch.take() {
@@ -636,6 +778,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     window.set_titlebar(Some(&titlebar));
     titlebar.set_visible(false);
     conversation.prepend(&room_header);
+    conversation.prepend(&chats.bar);
     let preferences = gtk::Window::builder()
         .title("Preferences")
         .transient_for(&window)
@@ -811,6 +954,9 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     }
                     drop(s);
                     (sidebar.refresh)();
+                    if paused {
+                        chats.remove_account(&name);
+                    }
                     status.set_text(if paused {
                         "Account paused"
                     } else {
@@ -818,6 +964,15 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     });
                 }
                 Update::Removed(name) => {
+                    if state
+                        .borrow()
+                        .selected
+                        .as_ref()
+                        .is_some_and(|(a, _)| a == &name)
+                    {
+                        thread.close();
+                    }
+                    thread.forget(&name);
                     avatars.forget(&name);
                     dismiss_search();
                     let mut s = state.borrow_mut();
@@ -826,6 +981,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     }
                     s.sliding.remove(&name);
                     s.rooms.remove(&name);
+                    s.offline.remove(&name);
                     s.silenced.remove(&name);
                     s.groups.retain(|(a, _), _| a != &name);
                     s.recent.retain(|(a, _)| a != &name);
@@ -842,6 +998,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         model.remove_all();
                     }
                     drop(s);
+                    chats.remove_account(&name);
                     (sidebar.forget)(&name);
                     refresh_accounts();
                     (sidebar.refresh)();
@@ -855,6 +1012,23 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         compose_row.set_visible(false);
                     }
                     status.set_text("Signed out");
+                }
+                Update::Connectivity(account, online) => {
+                    let mut s = state.borrow_mut();
+                    if !s.accounts.contains_key(&account) {
+                        continue;
+                    }
+                    if online {
+                        s.offline.remove(&account);
+                    } else {
+                        s.offline.insert(account.clone());
+                    }
+                    drop(s);
+                    (sidebar.refresh)();
+                    status.set_text(&format!(
+                        "{account} {}",
+                        if online { "connected" } else { "offline" }
+                    ));
                 }
                 Update::Status(msg) => {
                     status.set_text(&msg);
@@ -912,7 +1086,6 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                 }
                 Update::Timeline(..) => {}
                 Update::Rooms(account, joined) => {
-                    status.set_text(&format!("{account} connected"));
                     if !state
                         .borrow()
                         .accounts
@@ -1149,7 +1322,13 @@ mod gui_tests {
         wait(|| row_for("@peer:localhost").is_some())?;
         rooms.emit_by_name::<()>("activate", &[&row_for("@peer:localhost").unwrap()]);
         assert_eq!(buffer.char_count(), 0);
-        rooms.emit_by_name::<()>("activate", &[&row_for("@probe:localhost").unwrap()]);
+        let tabs = get("chat-tabs");
+        tabs.first_child()
+            .unwrap()
+            .first_child()
+            .and_downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
         assert_eq!(
             buffer
                 .text(&buffer.start_iter(), &buffer.end_iter(), true)
@@ -1159,34 +1338,6 @@ mod gui_tests {
         if scale > 1 {
             wait(|| model.n_items() >= scale + 2)?;
         }
-        let switcher = get("account-switcher")
-            .downcast::<gtk::MenuButton>()
-            .unwrap();
-        switcher.popup();
-        let choices = switcher.popover().unwrap().child().unwrap();
-        let mut choice = choices.first_child();
-        while let Some(item) = choice {
-            if let Some(button) = item.downcast_ref::<gtk::Button>()
-                && button.label().as_deref() == Some("@peer:localhost")
-            {
-                button.emit_clicked();
-                break;
-            }
-            choice = item.next_sibling();
-        }
-        assert!(row_for("@probe:localhost").is_none());
-        assert!(row_for("@peer:localhost").is_some());
-        wait(|| switcher.popover().is_none())?;
-        switcher.popup();
-        switcher
-            .popover()
-            .unwrap()
-            .child()
-            .unwrap()
-            .first_child()
-            .and_downcast::<gtk::Button>()
-            .unwrap()
-            .emit_clicked();
         let group_name = get("group-name").downcast::<gtk::Entry>().unwrap();
         group_name.set_text("Personal");
         get("group-create")
@@ -1288,9 +1439,37 @@ mod gui_tests {
         wait(|| messages.model().unwrap().n_items() > 0)?;
         rooms.emit_by_name::<()>("activate", &[&row_for("@probe:localhost").unwrap()]);
         wait(|| messages.model().unwrap().n_items() > 0)?;
+        let tabs = get("chat-tabs");
+        assert_ne!(tabs.first_child(), tabs.last_child());
+        win.set_default_size(1200, 740);
+        wait(|| win.width() > 1000)?;
+        gtk::prelude::WidgetExt::activate_action(
+            &win,
+            "win.open-thread",
+            Some(&env::var("MATRIX_TEST_EVENT")?.to_variant()),
+        )?;
+        let replies = get("thread-messages").downcast::<gtk::ListView>().unwrap();
+        wait(|| replies.is_mapped() && replies.model().unwrap().n_items() > 0)?;
+        let reply = get("thread-reply").downcast::<gtk::Entry>().unwrap();
+        reply.set_text("A reply from the thread pane");
+        reply.emit_activate();
+        wait(|| reply.text().is_empty() && replies.model().unwrap().n_items() > 1)?;
         if let Some(path) = env::var_os("MATRIX_TEST_SCREENSHOT") {
             snapshot(path)?;
         }
+        let nav = get("room-navigation")
+            .downcast::<adw::OverlaySplitView>()
+            .unwrap();
+        win.set_default_size(520, 640);
+        wait(|| nav.is_collapsed() && !nav.shows_sidebar() && get("composer").is_mapped())?;
+        get("show-rooms")
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        wait(|| nav.shows_sidebar())?;
+        rooms.emit_by_name::<()>("activate", &[&row_for("@probe:localhost").unwrap()]);
+        wait(|| !nav.shows_sidebar() && messages.model().unwrap().n_items() > 0)?;
+        win.set_default_size(960, 640);
         let memory = std::fs::read_to_string("/proc/self/smaps_rollup")?;
         eprintln!(
             "Sidebar rows {}; foreground {}",
@@ -1372,6 +1551,28 @@ mod gui_tests {
                                     .is_some_and(|m| m.body() == "Native send smoke test")
                             })
                         {
+                            let thread_id =
+                                matrix_sdk::ruma::EventId::parse(env::var("MATRIX_TEST_EVENT")?)?;
+                            let thread = room
+                                .timeline_builder()
+                                .with_focus(matrix_sdk_ui::timeline::TimelineFocus::Thread {
+                                    thread_id: thread_id.clone(),
+                                })
+                                .build()
+                                .await?;
+                            thread.paginate_backwards(20).await?;
+                            assert!(
+                                thread
+                                    .items()
+                                    .await
+                                    .iter()
+                                    .filter_map(|i| i.as_event())
+                                    .any(|event| event.content().thread_root().as_ref()
+                                        == Some(&thread_id)
+                                        && event.content().as_message().is_some_and(
+                                            |m| m.body() == "A reply from the thread pane"
+                                        ))
+                            );
                             break;
                         }
                     }

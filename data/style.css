@@ -44,3 +44,9 @@
 }
 #search-results { background-color: transparent; }
 #search-results row { padding: 8px 10px; border-radius: 9px; }
+
+.chat-tabs { padding: 5px 8px; border-bottom: 1px solid alpha(@window_fg_color, 0.12); }
+.chat-tab { border-radius: 9px; background-color: alpha(@window_fg_color, 0.06); }
+.chat-tab.active-chat { background-color: alpha(@accent_bg_color, 0.24); }
+
+#thread-pane { padding: 10px; }

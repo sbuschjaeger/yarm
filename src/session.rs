@@ -127,7 +127,11 @@ fn secret_store(id: Uuid, credential: &Credential) -> Result<(), Failure> {
 }
 
 async fn open(server: &str, path: &Path, key: &str, resolved: bool) -> Result<Client, Failure> {
-    let builder = Client::builder().handle_refresh_tokens();
+    let builder = Client::builder()
+        .with_threading_support(matrix_sdk::ThreadingSupport::Enabled {
+            with_subscriptions: false,
+        })
+        .handle_refresh_tokens();
     let builder = if resolved {
         builder.homeserver_url(server)
     } else {
@@ -220,6 +224,9 @@ pub async fn login(
             open(&server, &path, &key, false).await?
         } else {
             Client::builder()
+                .with_threading_support(matrix_sdk::ThreadingSupport::Enabled {
+                    with_subscriptions: false,
+                })
                 .handle_refresh_tokens()
                 .server_name_or_homeserver_url(&server)
                 .build()

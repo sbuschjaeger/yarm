@@ -6,6 +6,7 @@ use std::{error::Error, sync::Arc, time::Duration};
 
 pub type Failure = Box<dyn Error + Send + Sync>;
 pub enum Update {
+    Connectivity(String, bool),
     Account {
         account: crate::session::Account,
         restored: bool,
@@ -125,7 +126,9 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
                         change=room_changes.recv()=>{if matches!(change,Err(tokio::sync::broadcast::error::RecvError::Closed)){return;}},
                         value=entries.next()=>{if value.is_none(){return;}},
                         state=health.next()=>{match state{
-                            Some(matrix_sdk_ui::sync_service::State::Error(e))=>{let _=output.send(Update::Status(format!("{account}: {e}"))).await;tokio::time::sleep(Duration::from_secs(3)).await;service.start().await;},
+                            Some(matrix_sdk_ui::sync_service::State::Offline)=>{let _=output.send(Update::Connectivity(account.clone(),false)).await;},
+                            Some(matrix_sdk_ui::sync_service::State::Running)=>{let _=output.send(Update::Connectivity(account.clone(),true)).await;},
+                            Some(matrix_sdk_ui::sync_service::State::Error(e))=>{let _=output.send(Update::Connectivity(account.clone(),false)).await;let _=output.send(Update::Status(format!("{account}: {e}"))).await;tokio::time::sleep(Duration::from_secs(3)).await;service.start().await;},
                             None=>return,_=>{}
                         }}
                     }
@@ -144,9 +147,15 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
     }
     let mut settings = SyncSettings::default();
     let mut previous = None;
+    let mut online = None;
     loop {
         match client.sync_once(settings.clone()).await {
             Ok(batch) => {
+                if online.replace(true) != Some(true) {
+                    let _ = output
+                        .send(Update::Connectivity(account.clone(), true))
+                        .await;
+                }
                 settings = settings.token(batch.next_batch);
                 let mut rooms = client.joined_rooms();
                 rooms.sort_by_key(|r| (r.name(), r.room_id().to_owned()));
@@ -174,6 +183,11 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
                 }
             }
             Err(error) => {
+                if online.replace(false) != Some(false) {
+                    let _ = output
+                        .send(Update::Connectivity(account.clone(), false))
+                        .await;
+                }
                 if output
                     .send(Update::Status(format!("{account}: {error}")))
                     .await
@@ -203,6 +217,7 @@ pub enum Focus {
 
 pub async fn watch(room: Room, generation: u64, target: Option<Focus>, mut output: Sender<Update>) {
     use matrix_sdk_ui::timeline::{TimelineEventFocusThreadMode, TimelineFocus};
+    let thread = matches!(target, Some(Focus::Thread(_)));
     let builder = room.timeline_builder();
     let builder = match target {
         Some(Focus::Thread(thread_id)) => builder.with_focus(TimelineFocus::Thread { thread_id }),
@@ -222,6 +237,9 @@ pub async fn watch(room: Room, generation: u64, target: Option<Focus>, mut outpu
             return;
         }
     };
+    if thread && let Err(e) = timeline.paginate_backwards(40).await {
+        let _ = output.send(Update::Status(e.to_string())).await;
+    }
     let (mut items, stream) = timeline.subscribe().await;
     futures_util::pin_mut!(stream);
     loop {

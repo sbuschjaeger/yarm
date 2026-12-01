@@ -16,6 +16,13 @@
 
 - [x] On disposable Synapse, open the same room under two identities, send a reply in the thread pane, confirm its parent event on another device, resize to 520 px, reopen the room drawer and select a room. [Wide GTK screenshot](docs/chat-wide.png).
 
+- [x] Apply font family and point size across the GTK client, adjust the size with Ctrl++ and Ctrl+−, reload the saved font and restore the GNOME default.
+- [x] Build the Premium grammar POST with the documented form fields and fixed HTTPS destination. Verify that custom endpoints receive no Premium credentials and exercise save, restore and forget through the GTK controls and a private keyring.
+
+## Remaining verification
+
+- [ ] Verify a paid LanguageTool response with a valid Premium API account. The request-contract and credential-storage tests use synthetic credentials.
+
 ## Integration and performance checks
 
 - [x] Complete browser SSO through Synapse, a disposable loopback CAS identity provider, the SDK redirect listener and Matrix token login.
@@ -35,6 +42,6 @@
 - [x] Query the running application through a private AT-SPI registry and verify its tab role, named timeline and composer.
 - [x] Measure 1,000 disposable rooms and 10,000 seeded messages with encrypted persistent stores. Foreground PSS reached 317,769 KiB after one account and 359,925 KiB after two. Search including debounce was 247.6 ms p50 and 307.6 ms p95. The fixture used 69,040 KiB on disk. CPU averaged 2.10% of one core during a 30-second idle interval. These measurements predate the redesign.
 - [x] Release run on an i7-1185G7, two accounts, 1,000 disposable rooms and roughly 10,000 seeded messages. First login to room list 5.54 s. First room display 179 ms. Warm reopen 3–12 ms. Palette 16 ms. Search including debounce 259 ms p50 and 267 ms p95. Room-list scroll intervals 18.6 ms p50, 34.4 ms p95 and 47.4 ms maximum. Foreground PSS 393,858 KiB with one large account and 399,063 KiB with two. Immediately after hiding the first account, PSS was 394,172 KiB. CPU averaged 3.57% of one core over 30 s idle. Account data used 68,816 KiB. Search and reopening met the design targets. First display and scroll timing exceeded the 100 ms room and 16.7 ms frame budgets. Idle CPU exceeded 1%. Both memory figures exceeded the typical-account targets on this stress fixture. Measured before the final title-bar and bubble styling.
-- [x] Rebuild the development Flatpak and smoke-test its installed entry point on a private session bus. Format, all-target checks, Clippy, five unit tests and all three Synapse integration tests pass.
+- [x] Rebuild the development Flatpak and smoke-test its installed entry point on a private session bus. Format, all-target checks, Clippy, six unit tests and all four Synapse integration tests pass.
 
 The first two-account debug run measured 31.8 ms to room display, 3.9 ms to the search overlay and 247.9 ms to message results including debounce. The first 1,000-room fixture hit Synapse's room-creation rate limit during setup. The harness now configures that limit on the disposable server.

@@ -1,0 +1,134 @@
+use gtk::{glib, pango, prelude::*};
+use std::{cell::Cell, rc::Rc};
+
+pub fn install(window: &gtk::ApplicationWindow, host: &gtk::Box) {
+    let settings = gtk::Settings::for_display(&gtk::prelude::WidgetExt::display(window));
+    let current = || {
+        pango::FontDescription::from_string(
+            settings.gtk_font_name().as_deref().unwrap_or("Sans 11"),
+        )
+    };
+    let file = glib::user_config_dir().join("matrix-native-dev/font");
+    if let Ok(saved) = std::fs::read_to_string(&file) {
+        let font = pango::FontDescription::from_string(&saved);
+        if font.family().is_some() && (6 * pango::SCALE..=48 * pango::SCALE).contains(&font.size())
+        {
+            settings.set_gtk_font_name(Some(&saved));
+        }
+    }
+    let group = adw::PreferencesGroup::builder().title("Appearance").build();
+    let row = adw::ActionRow::builder().title("Font family").build();
+    let font = gtk::FontDialogButton::new(Some(gtk::FontDialog::new()));
+    font.set_widget_name("font-family");
+    font.set_level(gtk::FontLevel::Family);
+    font.set_font_desc(&current());
+    font.set_valign(gtk::Align::Center);
+    adw::prelude::ActionRowExt::add_suffix(&row, &font);
+    adw::prelude::ActionRowExt::set_activatable_widget(&row, Some(&font));
+    adw::prelude::PreferencesGroupExt::add(&group, &row);
+    let size = gtk::SpinButton::with_range(6., 48., 1.);
+    size.set_widget_name("font-size");
+    size.set_value(current().size() as f64 / pango::SCALE as f64);
+    size.set_valign(gtk::Align::Center);
+    let row = adw::ActionRow::builder()
+        .title("Font size")
+        .subtitle("Points")
+        .build();
+    adw::prelude::ActionRowExt::add_suffix(&row, &size);
+    adw::prelude::PreferencesGroupExt::add(&group, &row);
+    let reset = gtk::Button::with_label("Use system font");
+    reset.set_widget_name("system-font");
+    reset.set_halign(gtk::Align::Start);
+    let notice = gtk::Label::builder()
+        .xalign(0.)
+        .wrap(true)
+        .visible(false)
+        .build();
+    host.append(&group);
+    host.append(&reset);
+    host.append(&notice);
+    let resetting = Rc::new(Cell::new(false));
+    let apply = Rc::new(glib::clone!(
+        #[strong]
+        font,
+        #[strong]
+        size,
+        #[strong]
+        resetting,
+        #[strong]
+        file,
+        #[strong]
+        settings,
+        #[strong]
+        notice,
+        move || {
+            if resetting.get() {
+                return;
+            }
+            let Some(mut description) = font.font_desc() else {
+                return;
+            };
+            description.set_size(size.value_as_int() * pango::SCALE);
+            let name = description.to_string();
+            settings.set_gtk_font_name(Some(&name));
+            let result = std::fs::create_dir_all(file.parent().unwrap())
+                .map_err(|e| e.to_string())
+                .and_then(|_| {
+                    glib::file_set_contents(&file, name.as_bytes()).map_err(|e| e.to_string())
+                });
+            notice.set_visible(result.is_err());
+            if let Err(e) = result {
+                notice.set_text(&format!("Could not save font: {e}"));
+            }
+        }
+    ));
+    font.connect_font_desc_notify(glib::clone!(
+        #[strong]
+        apply,
+        move |_| apply()
+    ));
+    size.connect_value_changed(move |_| apply());
+    reset.connect_clicked(glib::clone!(
+        #[strong]
+        size,
+        move |_| {
+            resetting.set(true);
+            settings.reset_property("gtk-font-name");
+            let desc = pango::FontDescription::from_string(
+                settings.gtk_font_name().as_deref().unwrap_or("Sans 11"),
+            );
+            font.set_font_desc(&desc);
+            size.set_value(f64::from(desc.size()) / f64::from(pango::SCALE));
+            resetting.set(false);
+            match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    notice.set_text(&format!("Could not reset saved font: {e}"));
+                    notice.set_visible(true);
+                }
+                _ => notice.set_visible(false),
+            }
+        }
+    ));
+    for (name, keys, change) in [
+        (
+            "larger-text",
+            &["<Control>plus", "<Control>equal", "<Control>KP_Add"][..],
+            1.,
+        ),
+        (
+            "smaller-text",
+            &["<Control>minus", "<Control>KP_Subtract"][..],
+            -1.,
+        ),
+    ] {
+        let action = gtk::gio::SimpleAction::new(name, None);
+        action.connect_activate(glib::clone!(
+            #[strong]
+            size,
+            move |_, _| size.set_value(size.value() + change)
+        ));
+        let app = window.application().unwrap();
+        app.set_accels_for_action(&format!("app.{name}"), keys);
+        app.add_action(&action);
+    }
+}

@@ -1,6 +1,7 @@
 #![recursion_limit = "512"]
 mod accounts;
 mod actions;
+mod appearance;
 mod avatars;
 mod backend;
 mod chats;
@@ -88,7 +89,8 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     pref_pages.set_vhomogeneous(false);
     let writing = gtk::Box::new(gtk::Orientation::Vertical, 12);
     let desktop_options = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    for page in [&writing, &desktop_options] {
+    let appearance = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    for page in [&writing, &desktop_options, &appearance] {
         page.set_margin_top(18);
         page.set_margin_start(20);
         page.set_margin_end(20);
@@ -96,6 +98,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     for (id, title, child) in [
         ("accounts", "Accounts", &settings),
         ("composer", "Composer", &writing),
+        ("appearance", "Appearance", &appearance),
         ("desktop", "Desktop", &desktop_options),
     ] {
         pref_pages.add_titled(
@@ -742,6 +745,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     let titlebar = gtk::HeaderBar::new();
     titlebar.pack_start(&find);
     window.set_titlebar(Some(&titlebar));
+    appearance::install(&window, &appearance);
     chats.install_shortcuts(&window);
     let show_thread = gtk::gio::SimpleAction::new("open-thread", Some(glib::VariantTy::STRING));
     show_thread.connect_activate(glib::clone!(

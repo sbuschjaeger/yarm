@@ -1,3 +1,4 @@
+mod premium;
 use gtk::{glib, prelude::*};
 use serde::Deserialize;
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
@@ -17,6 +18,27 @@ struct Match {
 #[derive(Deserialize)]
 struct Replacement {
     value: String,
+}
+
+enum Service {
+    Custom(reqwest::Url),
+    Premium(premium::Credentials),
+}
+impl Service {
+    fn request(&self, client: &reqwest::Client, text: &str) -> reqwest::RequestBuilder {
+        let mut form = vec![("text", text), ("language", "auto")];
+        let url = match self {
+            Self::Custom(url) => url.as_str(),
+            Self::Premium(credentials) => {
+                form.extend([
+                    ("username", credentials.email.as_str()),
+                    ("apiKey", credentials.key.as_str()),
+                ]);
+                premium::ENDPOINT
+            }
+        };
+        client.post(url).form(&form)
+    }
 }
 
 fn char_offset(text: &str, utf16: usize) -> Option<i32> {
@@ -46,6 +68,10 @@ pub fn install(buffer: &sourceview5::Buffer, host: &gtk::Box, runtime: Arc<Runti
         .build();
     endpoint.set_widget_name("grammar-endpoint");
     panel.append(&endpoint);
+    let premium = premium::Premium::install(&panel, &endpoint);
+    let premium_toggle = premium.toggle;
+    let email = premium.email;
+    let key = premium.key;
     let remote = gtk::CheckButton::with_label(
         "Allow sending unsent drafts to this external service outside Matrix encryption",
     );
@@ -79,6 +105,12 @@ pub fn install(buffer: &sourceview5::Buffer, host: &gtk::Box, runtime: Arc<Runti
         endpoint,
         #[strong]
         remote,
+        #[strong]
+        premium_toggle,
+        #[strong]
+        email,
+        #[strong]
+        key,
         move || {
             let revision = counter.get() + 1;
             counter.set(revision);
@@ -89,15 +121,28 @@ pub fn install(buffer: &sourceview5::Buffer, host: &gtk::Box, runtime: Arc<Runti
             if !toggle.is_active() {
                 return;
             }
-            let Ok(url) = reqwest::Url::parse(&endpoint.text()) else {
-                return;
+            let service = if premium_toggle.is_active() {
+                if !remote.is_active() {
+                    return;
+                }
+                let email = email.text().trim().to_owned();
+                let key = key.text().to_string();
+                if email.is_empty() || key.trim().is_empty() {
+                    return;
+                }
+                Service::Premium(premium::Credentials { email, key })
+            } else {
+                let Ok(url) = reqwest::Url::parse(&endpoint.text()) else {
+                    return;
+                };
+                let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+                if !(local && matches!(url.scheme(), "http" | "https")
+                    || remote.is_active() && url.scheme() == "https")
+                {
+                    return;
+                }
+                Service::Custom(url)
             };
-            let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-            if !(local && matches!(url.scheme(), "http" | "https")
-                || remote.is_active() && url.scheme() == "https")
-            {
-                return;
-            }
             let text = buffer
                 .text(&buffer.start_iter(), &buffer.end_iter(), true)
                 .to_string();
@@ -127,9 +172,8 @@ pub fn install(buffer: &sourceview5::Buffer, host: &gtk::Box, runtime: Arc<Runti
                             .redirect(reqwest::redirect::Policy::none())
                             .timeout(Duration::from_secs(8))
                             .build()?;
-                        let mut response = client
-                            .post(url)
-                            .form(&[("text", request.as_str()), ("language", "auto")])
+                        let mut response = service
+                            .request(&client, &request)
                             .send()
                             .await?
                             .error_for_status()?;
@@ -146,9 +190,24 @@ pub fn install(buffer: &sourceview5::Buffer, host: &gtk::Box, runtime: Arc<Runti
                     if counter.get() != revision {
                         return;
                     }
-                    let Ok(Ok(response)) = reply else {
-                        results.append(&gtk::Label::new(Some("LanguageTool unavailable")));
-                        return;
+                    let response = match reply {
+                        Ok(Ok(response)) => response,
+                        error => {
+                            let code = error.ok().and_then(Result::err).and_then(|e| {
+                                e.downcast_ref::<reqwest::Error>()
+                                    .and_then(|http| http.status())
+                            });
+                            let message = match code.map(|s| s.as_u16()) {
+                                Some(401 | 403) => {
+                                    "LanguageTool denied access. Check your credentials and API plan."
+                                }
+                                Some(429) => "LanguageTool request limit reached. Try again later.",
+                                _ => "LanguageTool unavailable",
+                            };
+                            results
+                                .append(&gtk::Label::builder().label(message).wrap(true).build());
+                            return;
+                        }
                     };
                     for m in response.matches.into_iter().take(30) {
                         let Some(end) = m
@@ -216,12 +275,59 @@ pub fn install(buffer: &sourceview5::Buffer, host: &gtk::Box, runtime: Arc<Runti
             refresh();
         }
     ));
+    premium_toggle.connect_toggled(glib::clone!(
+        #[strong]
+        remote,
+        #[strong]
+        refresh,
+        move |_| {
+            remote.set_active(false);
+            refresh();
+        }
+    ));
+    email.connect_changed(glib::clone!(
+        #[strong]
+        refresh,
+        move |_| refresh()
+    ));
+    key.connect_changed(glib::clone!(
+        #[strong]
+        refresh,
+        move |_| refresh()
+    ));
     remote.connect_toggled(move |_| refresh());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn premium_credentials_only_go_to_premium() {
+        let client = reqwest::Client::new();
+        let secret = premium::Credentials {
+            email: "reader+test@example.test".into(),
+            key: "sample&key".into(),
+        };
+        let request = Service::Premium(secret)
+            .request(&client, "A draft")
+            .build()
+            .unwrap();
+        assert_eq!(request.url().as_str(), premium::ENDPOINT);
+        assert_eq!(request.method(), reqwest::Method::POST);
+        let body = std::str::from_utf8(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            "text=A+draft&language=auto&username=reader%2Btest%40example.test&apiKey=sample%26key"
+        );
+        let custom = Service::Custom("http://localhost:8081/v2/check".parse().unwrap())
+            .request(&client, "local")
+            .build()
+            .unwrap();
+        assert_eq!(
+            custom.body().unwrap().as_bytes().unwrap(),
+            b"text=local&language=auto"
+        );
+    }
     #[test]
     fn unicode_offsets() {
         let s = "a🙂ü";

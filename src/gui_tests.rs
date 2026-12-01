@@ -236,6 +236,91 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
     if scale == 1 {
         attachments::exercise(&win, &editor, &get("connection-status").downcast().unwrap())?;
     }
+    if scale == 1 {
+        let font = get("font-family")
+            .downcast::<gtk::FontDialogButton>()
+            .unwrap();
+        let size = get("font-size").downcast::<gtk::SpinButton>().unwrap();
+        font.set_font_desc(&gtk::pango::FontDescription::from_string("Serif"));
+        size.set_value(15.);
+        gtk::prelude::ActionGroupExt::activate_action(&app, "larger-text", None);
+        assert_eq!(size.value_as_int(), 16);
+        let saved_font = glib::user_config_dir().join("matrix-native-dev/font");
+        assert_eq!(std::fs::read_to_string(&saved_font)?, "Serif 16");
+        wait(|| {
+            editor
+                .pango_context()
+                .font_description()
+                .and_then(|d| d.family())
+                .is_some_and(|f| f.as_str() == "Serif")
+        })?;
+        let initial_pixels = editor.pango_context().font_description().unwrap().size();
+        gtk::prelude::ActionGroupExt::activate_action(&app, "smaller-text", None);
+        assert_eq!(size.value_as_int(), 15);
+        wait(|| {
+            editor
+                .pango_context()
+                .font_description()
+                .is_some_and(|d| d.size() < initial_pixels)
+        })?;
+        let restored = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let settings = gtk::Settings::for_display(&gtk::prelude::WidgetExt::display(&win));
+        settings.reset_property("gtk-font-name");
+        appearance::install(
+            &win.clone().downcast::<gtk::ApplicationWindow>().unwrap(),
+            &restored,
+        );
+        assert_eq!(settings.gtk_font_name().as_deref(), Some("Serif 15"));
+        get("system-font")
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        assert!(!saved_font.exists());
+        let premium = get("grammar-premium")
+            .downcast::<gtk::CheckButton>()
+            .unwrap();
+        premium.set_active(true);
+        let key = get("premium-key").downcast::<gtk::PasswordEntry>().unwrap();
+        wait(|| key.parent().unwrap().is_sensitive())?;
+        get("premium-email")
+            .downcast::<gtk::Entry>()
+            .unwrap()
+            .set_text("fixture@example.test");
+        key.set_text("fixture-only");
+        get("premium-save")
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        let status = get("premium-status").downcast::<gtk::Label>().unwrap();
+        wait(|| status.text() == "Credentials saved")?;
+        let restored = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        grammar::install(&sourceview5::Buffer::new(None), &restored, runtime.clone());
+        let again = |name| widget(restored.upcast_ref(), name).unwrap();
+        again("grammar-premium")
+            .downcast::<gtk::CheckButton>()
+            .unwrap()
+            .set_active(true);
+        wait(|| {
+            again("premium-key")
+                .downcast::<gtk::PasswordEntry>()
+                .unwrap()
+                .text()
+                == "fixture-only"
+        })?;
+        assert_eq!(
+            again("premium-email")
+                .downcast::<gtk::Entry>()
+                .unwrap()
+                .text(),
+            "fixture@example.test"
+        );
+        get("premium-forget")
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        wait(|| status.text() == "Credentials cleared" && key.text().is_empty())?;
+        premium.set_active(false);
+    }
     let pss = || -> Result<String, backend::Failure> {
         Ok(std::fs::read_to_string("/proc/self/smaps_rollup")?
             .lines()

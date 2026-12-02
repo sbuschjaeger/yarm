@@ -5,10 +5,7 @@ use crate::{
 };
 use futures_util::StreamExt;
 use gtk::{glib, prelude::*};
-use matrix_sdk::{
-    Room,
-    ruma::{OwnedEventId, events::room::message::RoomMessageEventContent},
-};
+use matrix_sdk::{Room, ruma::OwnedEventId};
 use matrix_sdk_ui::timeline::Timeline;
 use std::{
     cell::{Cell, RefCell},
@@ -31,13 +28,20 @@ pub(super) struct ThreadView {
     pub split: adw::OverlaySplitView,
     state: Rc<RefCell<ThreadState>>,
     entry: gtk::Entry,
+    send: gtk::Button,
     status: gtk::Label,
     model: gtk::gio::ListStore,
     runtime: Arc<Runtime>,
     version: Rc<Cell<u64>>,
+    workspace: crate::resume::Workspace,
 }
 impl ThreadView {
-    pub fn new(content: &gtk::Box, runtime: Arc<Runtime>, avatars: Avatars) -> Self {
+    pub fn new(
+        content: &gtk::Box,
+        runtime: Arc<Runtime>,
+        avatars: Avatars,
+        workspace: crate::resume::Workspace,
+    ) -> Self {
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 8);
         sidebar.set_widget_name("thread-pane");
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -79,6 +83,7 @@ impl ThreadView {
             .tooltip_text("Send thread reply")
             .build();
         send.add_css_class("suggested-action");
+        send.set_widget_name("thread-send");
         row.append(&send);
         sidebar.append(&row);
         let split = adw::OverlaySplitView::builder()
@@ -95,11 +100,33 @@ impl ThreadView {
             split,
             state: Default::default(),
             entry,
+            send: send.clone(),
             status,
             model,
             runtime,
             version: Default::default(),
+            workspace,
         };
+        view.entry.connect_changed(glib::clone!(
+            #[strong]
+            view,
+            move |entry| {
+                let Ok(s) = view.state.try_borrow() else {
+                    return;
+                };
+                let Some((owner, id, root)) = &s.active else {
+                    return;
+                };
+                view.workspace.change(owner, |saved| {
+                    let drafts = saved.thread_drafts.entry(id.clone()).or_default();
+                    if entry.text().is_empty() {
+                        drafts.remove(root);
+                    } else {
+                        drafts.insert(root.clone(), entry.text().to_string());
+                    }
+                });
+            }
+        ));
         let split = view.split.clone();
         close.connect_clicked(glib::clone!(
             #[weak]
@@ -131,7 +158,7 @@ impl ThreadView {
                 }
                 button.set_sensitive(false);
                 let revision = view.version.get();
-                let message = RoomMessageEventContent::text_markdown(&text);
+                let message = crate::attention::message(&text);
                 let task = view
                     .runtime
                     .spawn(async move { t.send(message.into()).await });
@@ -162,6 +189,14 @@ impl ThreadView {
         self.version.set(self.version.get() + 1);
         let mut s = self.state.borrow_mut();
         if let Some(key) = s.active.take() {
+            if self
+                .split
+                .root()
+                .and_downcast::<gtk::Window>()
+                .is_some_and(|w| w.is_visible())
+            {
+                self.workspace.change(&key.0, |s| s.thread = None);
+            }
             let text = self.entry.text();
             if text.is_empty() {
                 s.drafts.remove(&key);
@@ -185,18 +220,55 @@ impl ThreadView {
             .drafts
             .retain(|(a, _, _), _| a != owner);
     }
-    pub fn open(&self, room: Room, id: OwnedEventId) {
-        self.reset();
-        let revision = self.version.get();
+    pub fn open(
+        &self,
+        room: Room,
+        id: OwnedEventId,
+        cached: &[Arc<matrix_sdk_ui::timeline::TimelineItem>],
+    ) {
         let key = (
             room.client().user_id().unwrap().to_string(),
             room.room_id().to_string(),
             id.clone(),
         );
+        if self.state.borrow().active.as_ref() == Some(&key) {
+            self.entry.grab_focus();
+            return;
+        }
+        self.reset();
+        self.send.set_sensitive(false);
+        let revision = self.version.get();
+        let mut previous: Vec<_> = cached
+            .iter()
+            .filter(|i| {
+                i.as_event().is_some_and(|e| {
+                    e.event_id() == Some(id.as_ref())
+                        || e.content().thread_root().as_ref() == Some(&id)
+                })
+            })
+            .cloned()
+            .collect();
+        timeline_view::update(&self.model, &[], &previous, &room);
         {
             let mut s = self.state.borrow_mut();
-            self.entry
-                .set_text(s.drafts.get(&key).map_or("", String::as_str));
+            let saved = self
+                .workspace
+                .get(&key.0, |v| {
+                    v.thread_drafts
+                        .get(&key.1)
+                        .and_then(|d| d.get(&key.2))
+                        .cloned()
+                })
+                .flatten();
+            self.entry.set_text(
+                s.drafts
+                    .get(&key)
+                    .map(String::as_str)
+                    .or(saved.as_deref())
+                    .unwrap_or(""),
+            );
+            self.workspace
+                .change(&key.0, |v| v.thread = Some((key.1.clone(), key.2.clone())));
             s.active = Some(key);
         }
         self.split.set_show_sidebar(true);
@@ -210,13 +282,15 @@ impl ThreadView {
         )));
         let view = self.clone();
         glib::spawn_future_local(async move {
-            let mut previous = Vec::new();
             while let Some(update) = rx.next().await {
                 if view.version.get() != revision {
                     break;
                 }
                 match update {
                     Update::Timeline(_, t, items) => {
+                        if view.state.borrow().timeline.is_none() {
+                            view.send.set_sensitive(true);
+                        }
                         view.state.borrow_mut().timeline = Some(t);
                         timeline_view::update(&view.model, &previous, &items, &room);
                         previous = items;

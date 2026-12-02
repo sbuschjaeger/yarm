@@ -76,13 +76,29 @@
 #composer, #composer text { color: @window_fg_color; caret-color: @window_fg_color; }
 
 .sidebar-line { padding: 4px 0; }
-.compact .sidebar-line { padding: 1px 0; }
 .compact #room-list row { margin-top: 0; margin-bottom: 0; }
 .compact .chat-tabs { padding: 2px 6px; }
-.compact .message-bubble { padding: 3px 7px; }
 .classic-messages .message-bubble {
   background-color: transparent;
   border: none;
   border-radius: 0;
   padding: 0;
 }
+.message-line { margin-top: 1px; margin-bottom: 3px; }
+.message-line.new-sender { margin-top: 8px; }
+.compact .message-line { margin: 0; }
+.compact .message-line.new-sender { margin-top: 2px; }
+.compact .message-line button { min-width: 20px; min-height: 20px; padding: 1px; }
+.compact .sidebar-line { padding: 0; }
+.compact .room-toolbar { padding: 0 6px; }
+.compact .message-bubble { padding: 2px 6px; }
+.compact.classic-messages .message-bubble { padding: 0; }
+.message-bubble.attachment-card, .classic-messages .attachment-card, .upload-card {
+  background-color: alpha(@accent_bg_color, 0.075);
+  border-left: 3px solid alpha(@accent_bg_color, 0.72);
+  border-radius: 6px;
+  padding: 6px 9px;
+}
+.inline-context { padding: 2px 12px; border-left: 3px solid @accent_bg_color; }
+.sidebar-line.drop-before { box-shadow: inset 0 2px @accent_bg_color; }
+.sidebar-line.drop-after { box-shadow: inset 0 -2px @accent_bg_color; }

@@ -1,8 +1,7 @@
 use crate::{State, backend::Focus, search::Open};
+use adw::prelude::{MessageDialogExt, MessageDialogExtManual};
 use gtk::{glib, prelude::*};
-use matrix_sdk::{
-    room::edit::EditedContent, ruma::events::room::message::RoomMessageEventContentWithoutRelation,
-};
+use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk_ui::timeline::EventTimelineItem;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use tokio::runtime::Runtime;
@@ -132,7 +131,7 @@ pub fn render(
         .map(|m| m.body())
         .unwrap_or_else(|| {
             if event.content().is_redacted() {
-                "[Redacted]"
+                "[Deleted]"
             } else {
                 "[Room event]"
             }
@@ -219,10 +218,124 @@ pub fn render(
     )
 }
 
-#[allow(
-    deprecated,
-    reason = "GTK Dialog supports the editable message action field"
-)]
+#[derive(Clone)]
+enum Mode {
+    Reply(matrix_sdk::ruma::OwnedEventId),
+    Edit(matrix_sdk_ui::timeline::TimelineEventItemId),
+}
+#[derive(Clone)]
+pub(super) struct Inline {
+    pub bar: gtk::Box,
+    title: gtk::Label,
+    editor: sourceview5::View,
+    mode: Rc<RefCell<Option<(Mode, String)>>>,
+}
+impl Inline {
+    pub fn new(editor: &sourceview5::View) -> Self {
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        bar.add_css_class("inline-context");
+        bar.set_visible(false);
+        let title = gtk::Label::builder()
+            .hexpand(true)
+            .xalign(0.)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        bar.append(&title);
+        let cancel = gtk::Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text("Cancel reply or edit")
+            .build();
+        cancel.add_css_class("flat");
+        bar.append(&cancel);
+        let this = Self {
+            bar,
+            title,
+            editor: editor.clone(),
+            mode: Default::default(),
+        };
+        cancel.connect_clicked(glib::clone!(
+            #[strong]
+            this,
+            move |_| {
+                this.cancel();
+                this.editor.grab_focus();
+            }
+        ));
+        this
+    }
+    fn begin(&self, mode: Mode, event: &EventTimelineItem) {
+        self.cancel();
+        let buffer = self.editor.buffer();
+        let original = buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
+            .to_string();
+        let body = event
+            .content()
+            .as_message()
+            .map(|m| m.body())
+            .unwrap_or("Message");
+        let editing = matches!(mode, Mode::Edit(_));
+        *self.mode.borrow_mut() = Some((mode, original));
+        if editing {
+            buffer.set_text(body);
+            buffer.place_cursor(&buffer.end_iter());
+        }
+        self.title.set_text(&format!(
+            "{} · {}",
+            if editing {
+                "Editing message".to_owned()
+            } else {
+                format!("Replying to {}", sender_name(event))
+            },
+            body.lines().next().unwrap_or("")
+        ));
+        self.bar.set_visible(true);
+        self.editor.grab_focus();
+    }
+    pub fn editing(&self) -> bool {
+        matches!(self.mode.borrow().as_ref(), Some((Mode::Edit(_), _)))
+    }
+    pub fn cancel(&self) {
+        let old = self.mode.borrow_mut().take();
+        if let Some((Mode::Edit(_), draft)) = old {
+            self.editor.buffer().set_text(&draft);
+        }
+        self.bar.set_visible(false);
+    }
+    pub fn sent(&self) {
+        let edit = self.editing();
+        self.cancel();
+        if !edit {
+            self.editor.buffer().set_text("");
+        }
+    }
+    pub fn send(
+        &self,
+        timeline: Arc<matrix_sdk_ui::timeline::Timeline>,
+        text: String,
+        runtime: &Runtime,
+    ) -> tokio::task::JoinHandle<Result<(), crate::backend::Failure>> {
+        let mode = self.mode.borrow().as_ref().map(|(m, _)| m.clone());
+        runtime.spawn(async move {
+            let message = crate::attention::message(&text);
+            match mode {
+                Some(Mode::Reply(id)) => {
+                    timeline.send_reply(message.into(), id).await?;
+                }
+                Some(Mode::Edit(id)) => {
+                    timeline
+                        .edit(&id, EditedContent::RoomMessage(message.into()))
+                        .await?;
+                }
+                None => {
+                    timeline.send(message.into()).await?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
 pub(super) fn install(
     list: &gtk::ListView,
     window: &gtk::ApplicationWindow,
@@ -230,164 +343,301 @@ pub(super) fn install(
     open: Open,
     runtime: Arc<Runtime>,
     status: &gtk::Label,
+    inline: Inline,
 ) {
-    list.connect_activate(glib::clone!(
-        #[weak]
-        window,
+    let pop = gtk::Popover::new();
+    let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    pop.set_child(Some(&menu));
+    pop.set_parent(list);
+
+    let reaction = Rc::new(RefCell::new(
+        None::<(
+            Arc<matrix_sdk_ui::timeline::Timeline>,
+            matrix_sdk_ui::timeline::TimelineEventItemId,
+        )>,
+    ));
+    let picker = crate::emoji::palette(glib::clone!(
+        #[strong]
+        runtime,
+        #[strong]
+        reaction,
         #[strong]
         status,
-        move |_, index| {
-            let s = state.borrow();
-            let Some(event) = s
-                .events
-                .get(index as usize)
-                .and_then(|i| i.as_event())
-                .cloned()
-            else {
+        move |emoji| {
+            let Some((t, id)) = reaction.borrow_mut().take() else {
                 return;
             };
-            let Some((_, room)) = s.selected.clone() else {
-                return;
-            };
-            let Some(timeline) = s.timeline.clone() else {
-                return;
-            };
-            let dialog = gtk::Dialog::builder()
-                .transient_for(&window)
-                .modal(true)
-                .title("Message actions")
-                .build();
-            let text = gtk::Entry::builder()
-                .placeholder_text("Reply, replacement text, or reaction")
-                .build();
-            let preview = gtk::Label::builder().use_markup(true).label(render(room.room_id(), &event, false)).wrap(true).max_width_chars(60).build();
-            let owner=room.client().user_id().unwrap().to_string();
-            preview.connect_activate_link(glib::clone!(#[weak] window, #[weak] dialog, #[upgrade_or] glib::Propagation::Stop, move |_,url| {
-                if crate::conversations::is_matrix_link(url) {
-                    dialog.response(gtk::ResponseType::Cancel);
-                    let _=gtk::prelude::WidgetExt::activate_action(&window,"win.matrix-link",Some(&(&owner,url).to_variant()));
-                    glib::Propagation::Stop
-                } else {glib::Propagation::Proceed}
-            }));
-            dialog.content_area().append(&preview);
-            text.set_widget_name("message-action-text");
-            dialog.content_area().append(&text);
-            dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-            for (label, id) in [("Reply", 1), ("React", 2), ("Thread", 3)] {
-                dialog.add_button(label, gtk::ResponseType::Other(id));
-            }
-            let attachment = attachment(&event);
-            if let Some((_, image)) = &attachment {
-                if *image {
-                    dialog.add_button("Open image", gtk::ResponseType::Other(8));
-                }
-                dialog.add_button("Save file…", gtk::ResponseType::Other(9));
-            }
-            if event.local_echo_send_handle().is_some() {
-                dialog.add_button("Retry", gtk::ResponseType::Other(6));
-                dialog.add_button("Cancel send", gtk::ResponseType::Other(7));
-            }
-            if event.is_editable() {
-                dialog.add_button("Edit", gtk::ResponseType::Other(4));
-            }
-            if event.is_own() {
-                dialog.add_button("Redact", gtk::ResponseType::Other(5));
-            }
+            let emoji = emoji.to_string();
+            let job = runtime.spawn(async move { t.toggle_reaction(&id, &emoji).await });
             glib::spawn_future_local(glib::clone!(
-                #[strong]
-                open,
-                #[strong]
-                runtime,
                 #[strong]
                 status,
                 async move {
-                    let response = dialog.run_future().await;
-                    dialog.close();
-                    let gtk::ResponseType::Other(action) = response else {
-                        return;
-                    };
-                    let id = event.identifier();
-                    let remote = event.event_id().map(ToOwned::to_owned);
-                    let input = text.text().to_string();
-                    if action == 3 {
-                        if let Some(id) = event.content().thread_root().or(remote) {
-                            open(room, Some(Focus::Thread(id)));
-                        }
-                        return;
-                    }
-                    if let Some((src, _)) = attachment {
-                        if action == 8 {
-                            if let Err(e) = crate::timeline_view::view_image(
-                                room,
-                                src,
-                                runtime,
-                                window.upcast_ref(),
-                            )
-                            .await
-                            {
-                                status.set_text(&e.to_string());
-                            }
-                            return;
-                        }
-                        if action == 9 {
-                            let name=event.content().as_message().map(|m|m.body()).unwrap_or("attachment").to_owned();
-                            if let Err(e)=save_file(room,src,name,window.upcast_ref(),runtime).await {status.set_text(&e.to_string());}
-                            return;
-                        }
-                    }
-                    if matches!(action, 1 | 2 | 4) && input.trim().is_empty() {
-                        status.set_text("Enter text for this action");
-                        return;
-                    }
-                    let result = runtime
-                        .spawn(async move {
-                            match action {
-                                1 => {
-                                    let remote =
-                                        remote.ok_or("Wait until the message has been sent")?;
-                                    timeline
-                                        .send_reply(
-                                            RoomMessageEventContentWithoutRelation::text_markdown(
-                                                input,
-                                            ),
-                                            remote,
-                                        )
-                                        .await?;
-                                }
-                                2 => {
-                                    timeline.toggle_reaction(&id, &input).await?;
-                                }
-                                4 => {
-                                    timeline
-                                        .edit(
-                                            &id,
-                                            EditedContent::RoomMessage(
-                                                RoomMessageEventContentWithoutRelation::text_markdown(
-                                                    input,
-                                                ),
-                                            ),
-                                        )
-                                        .await?;
-                                }
-                                6 => retry(&room, &event).await?,
-                                7 => {
-                                    if let Some(h) = event.local_echo_send_handle() {
-                                        h.abort().await?;
-                                    }
-                                }
-                                5 => timeline.redact(&id, None).await?,
-                                _ => {}
-                            }
-                            Ok::<_, crate::backend::Failure>(())
-                        })
-                        .await;
-                    match result {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => status.set_text(&e.to_string()),
-                        Err(e) => status.set_text(&e.to_string()),
+                    if let Ok(Err(e)) = job.await {
+                        status.set_text(&e.to_string());
                     }
                 }
             ));
         }
     ));
+    picker.set_parent(list);
+    picker.set_widget_name("reaction-picker");
+    picker.connect_closed(glib::clone!(
+        #[strong]
+        reaction,
+        move |_| {
+            reaction.borrow_mut().take();
+        }
+    ));
+    pop.connect_closed(glib::clone!(
+        #[weak]
+        menu,
+        move |_| {
+            while let Some(child) = menu.first_child() {
+                menu.remove(&child);
+            }
+        }
+    ));
+    list.connect_destroy(glib::clone!(
+        #[strong]
+        pop,
+        #[strong]
+        picker,
+        move |_| {
+            if pop.parent().is_some() {
+                pop.unparent();
+            }
+            if picker.parent().is_some() {
+                picker.unparent();
+            }
+        }
+    ));
+    list.connect_unrealize(glib::clone!(
+        #[strong]
+        pop,
+        #[strong]
+        picker,
+        move |_| {
+            pop.popdown();
+            picker.popdown();
+        }
+    ));
+    let window = window.downgrade();
+    let status = status.clone();
+    list.connect_activate(move |list, index| {
+        let Some(window) = window.upgrade() else {
+            return;
+        };
+        let s = state.borrow();
+        let Some(event) = s
+            .events
+            .get(index as usize)
+            .and_then(|i| i.as_event())
+            .cloned()
+        else {
+            return;
+        };
+        let Some((_, room)) = s.selected.clone() else {
+            return;
+        };
+        let Some(timeline) = s.timeline.clone() else {
+            return;
+        };
+        let generation = s.generation;
+        drop(s);
+        while let Some(c) = menu.first_child() {
+            menu.remove(&c);
+        }
+        let mut row = list.first_child();
+        while let Some(w) = row {
+            if event.event_id().is_some_and(|id| {
+                w.first_child()
+                    .is_some_and(|c| c.widget_name() == id.as_str())
+            }) && let Some(bounds) = w.compute_bounds(list)
+            {
+                let rect = gtk::gdk::Rectangle::new(
+                    (bounds.x() + bounds.width() - 28.) as i32,
+                    bounds.center().y().clamp(0., list.height().max(0) as f32) as i32,
+                    1,
+                    1,
+                );
+                pop.set_pointing_to(Some(&rect));
+                picker.set_pointing_to(Some(&rect));
+                break;
+            }
+            row = w.next_sibling();
+        }
+        let attachment = attachment(&event);
+        for (op, label, icon, visible) in [
+            (
+                "reply",
+                "Reply",
+                "mail-reply-sender-symbolic",
+                event.event_id().is_some(),
+            ),
+            (
+                "edit",
+                "Edit",
+                "document-edit-symbolic",
+                event.is_editable(),
+            ),
+            ("react", "React…", "face-smile-symbolic", true),
+            (
+                "thread",
+                "Open thread",
+                "view-list-symbolic",
+                event.event_id().is_some(),
+            ),
+            (
+                "image",
+                "Open image",
+                "image-x-generic-symbolic",
+                attachment.as_ref().is_some_and(|(_, i)| *i),
+            ),
+            (
+                "download",
+                "Download…",
+                "folder-download-symbolic",
+                attachment.is_some(),
+            ),
+            (
+                "retry",
+                "Retry",
+                "view-refresh-symbolic",
+                event.local_echo_send_handle().is_some(),
+            ),
+            (
+                "cancel",
+                "Cancel send",
+                "process-stop-symbolic",
+                event.local_echo_send_handle().is_some(),
+            ),
+            ("delete", "Delete", "user-trash-symbolic", event.is_own()),
+        ] {
+            if !visible {
+                continue;
+            }
+            let b = gtk::Button::new();
+            b.set_widget_name(&format!("message-{op}"));
+            b.add_css_class("flat");
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            line.append(&gtk::Image::from_icon_name(icon));
+            line.append(&gtk::Label::new(Some(label)));
+            b.set_child(Some(&line));
+            menu.append(&b);
+            let pop = pop.downgrade();
+            let state = state.clone();
+            let timeline = timeline.clone();
+            let inline = inline.clone();
+            let room = room.clone();
+            let event = event.clone();
+            let open = open.clone();
+            let picker = picker.clone();
+            let reaction = reaction.clone();
+            let runtime = runtime.clone();
+            let status = status.clone();
+            let window = window.downgrade();
+            b.connect_clicked(move |_| {
+                let Some(pop) = pop.upgrade() else { return };
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                pop.popdown();
+                if state.borrow().generation != generation {
+                    return;
+                }
+                let id = event.identifier();
+                let remote = event.event_id().map(ToOwned::to_owned);
+                match op {
+                    "reply" => {
+                        if let Some(id) = remote {
+                            inline.begin(Mode::Reply(id), &event);
+                        }
+                    }
+                    "edit" => inline.begin(Mode::Edit(id), &event),
+                    "react" => {
+                        *reaction.borrow_mut() = Some((timeline.clone(), id));
+                        picker.popup();
+                    }
+                    "thread" => {
+                        if let Some(root) = event.content().thread_root().or(remote) {
+                            open(room.clone(), Some(Focus::Thread(root)));
+                        }
+                    }
+                    _ => {
+                        let room = room.clone();
+                        let timeline = timeline.clone();
+                        let event = event.clone();
+                        let runtime = runtime.clone();
+                        let status = status.clone();
+                        glib::spawn_future_local(async move {
+                            let result: Result<(), crate::backend::Failure> = async {
+                                if let Some((src, _)) = crate::actions::attachment(&event) {
+                                    if op == "image" {
+                                        return crate::timeline_view::view_image(
+                                            room,
+                                            src,
+                                            runtime,
+                                            window.upcast_ref(),
+                                        )
+                                        .await;
+                                    }
+                                    if op == "download" {
+                                        return save_file(
+                                            room,
+                                            src,
+                                            event.content().as_message().unwrap().body().to_owned(),
+                                            window.upcast_ref(),
+                                            runtime,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                if op == "delete" {
+                                    let confirm = adw::MessageDialog::new(
+                                        Some(&window),
+                                        Some("Delete this message?"),
+                                        Some("This removes the message for everyone in the room."),
+                                    );
+                                    confirm.add_responses(&[
+                                        ("cancel", "Cancel"),
+                                        ("delete", "Delete"),
+                                    ]);
+                                    confirm.set_response_appearance(
+                                        "delete",
+                                        adw::ResponseAppearance::Destructive,
+                                    );
+                                    confirm.set_close_response("cancel");
+                                    if confirm.choose_future().await != "delete" {
+                                        return Ok(());
+                                    }
+                                }
+                                runtime
+                                    .spawn(async move {
+                                        match op {
+                                            "delete" => timeline.redact(&id, None).await?,
+                                            "retry" => retry(&room, &event).await?,
+                                            "cancel" => {
+                                                if let Some(h) = event.local_echo_send_handle() {
+                                                    h.abort().await?;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                        Ok::<_, crate::backend::Failure>(())
+                                    })
+                                    .await??;
+                                Ok(())
+                            }
+                            .await;
+                            if let Err(e) = result {
+                                status.set_text(&e.to_string());
+                            }
+                        });
+                    }
+                }
+            });
+        }
+        pop.popup();
+    });
 }

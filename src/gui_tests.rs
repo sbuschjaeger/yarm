@@ -110,6 +110,27 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
             })
             .unwrap_or_else(|| panic!("Missing GTK control {name}"))
     };
+    if env::var_os("MATRIX_TEST_REOPEN").is_some() {
+        let buf = get("composer")
+            .downcast::<sourceview5::View>()
+            .unwrap()
+            .buffer();
+        let reply = get("thread-reply").downcast::<gtk::Entry>().unwrap();
+        wait(|| {
+            buf.text(&buf.start_iter(), &buf.end_iter(), false) == "restart room draft"
+                && reply.text() == "restart thread draft"
+        })?;
+        assert!(get("history-forward").is_sensitive());
+        assert!(
+            get("room-details-text")
+                .downcast::<gtk::Label>()
+                .unwrap()
+                .text()
+                .contains("@peer:localhost")
+        );
+        assert!(get("chat-tabs").observe_children().n_items() >= 2);
+        return Ok(());
+    }
     get("homeserver")
         .downcast::<gtk::Entry>()
         .unwrap()
@@ -170,7 +191,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
             .unwrap()
             .model()
             .unwrap();
-        wait(|| newer.is_visible() && history.n_items() > 0)?;
+        wait(|| newer.is_sensitive() && history.n_items() > 0)?;
         let before = history.n_items();
         newer.emit_clicked();
         wait(|| history.n_items() > before)?;
@@ -188,6 +209,9 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         .unwrap()
         .buffer();
     let editor = get("composer").downcast::<sourceview5::View>().unwrap();
+    if env::var_os("MATRIX_TEST_COMPOSER_ONLY").is_some() {
+        return exercise_long_message(&editor, &get);
+    }
     buffer.set_text(":wave");
     buffer.place_cursor(&buffer.end_iter());
     let suggestions = get("emoji-suggestions");
@@ -377,6 +401,12 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
             .unwrap()
             .set_active(false);
     }
+    if env::var_os("MATRIX_TEST_RESTART").is_some() {
+        get("remember-session")
+            .downcast::<gtk::CheckButton>()
+            .unwrap()
+            .set_active(true);
+    }
     buffer.set_text("Unsent account-specific draft");
     get("username")
         .downcast::<gtk::Entry>()
@@ -417,10 +447,58 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         .emit_clicked();
     let selection = model.clone().downcast::<gtk::SingleSelection>().unwrap();
     selection.set_selected(row_for("@probe:localhost").unwrap());
-    get("group-assign")
-        .downcast::<gtk::Button>()
-        .unwrap()
-        .emit_clicked();
+    let move_into = |account: &str, group: &str| -> Result<(), backend::Failure> {
+        fn find(w: &gtk::Widget, account: &str, room: &str) -> Option<gtk::Widget> {
+            if w.widget_name() == "room-item"
+                && w.tooltip_text()
+                    .is_some_and(|s| s.contains(account) && s.starts_with(room))
+            {
+                return Some(w.clone());
+            }
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                if let Some(row) = find(&c, account, room) {
+                    return Some(row);
+                }
+                child = c.next_sibling();
+            }
+            None
+        }
+        let index = row_for(account).unwrap();
+        rooms.scroll_to(index, gtk::ListScrollFlags::NONE, None);
+        wait(|| find(rooms.upcast_ref(), account, &fixture_name).is_some())?;
+        let source = find(rooms.upcast_ref(), account, &fixture_name)
+            .unwrap()
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .filter_map(Result::ok)
+            .find_map(|o| o.downcast::<gtk::DragSource>().ok())
+            .unwrap();
+        assert!(
+            source
+                .emit_by_name::<Option<gtk::gdk::ContentProvider>>("prepare", &[&0., &0.])
+                .is_some()
+        );
+        rooms.scroll_to(0, gtk::ListScrollFlags::NONE, None);
+        let name = format!("room-group-{group}");
+        wait(|| widget(rooms.upcast_ref(), &name).is_some())?;
+        let dest = get(&name)
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .filter_map(Result::ok)
+            .find_map(|o| o.downcast::<gtk::DropTarget>().ok())
+            .unwrap();
+        assert!(dest.emit_by_name::<bool>(
+            "drop",
+            &[
+                &glib::BoxedValue("matrix-native-sidebar".to_value()),
+                &0.,
+                &0.
+            ]
+        ));
+        Ok(())
+    };
+    move_into("@probe:localhost", "Personal")?;
     assert_eq!(row_for("@probe:localhost"), Some(1));
     selection.set_selected(0);
     rooms.emit_by_name::<()>("activate", &[&0u32]);
@@ -450,10 +528,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
 
     selection.set_selected(row_for("@peer:localhost").unwrap());
     group_name.set_text("Research");
-    get("group-assign")
-        .downcast::<gtk::Button>()
-        .unwrap()
-        .emit_clicked();
+    move_into("@peer:localhost", "Research")?;
     let before = row_for("@probe:localhost").unwrap();
     selection.set_selected(before);
     let direction = if before == 1 {
@@ -558,7 +633,11 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         Some(&env::var("MATRIX_TEST_EVENT")?.to_variant()),
     )?;
     let replies = get("thread-messages").downcast::<gtk::ListView>().unwrap();
-    wait(|| replies.is_mapped() && replies.model().unwrap().n_items() > 0)?;
+    wait(|| {
+        replies.is_mapped()
+            && replies.model().unwrap().n_items() > 0
+            && get("thread-send").is_sensitive()
+    })?;
     if env::var_os("MATRIX_TEST_A11Y").is_some() {
         let mut probe = std::process::Command::new("/usr/bin/python3")
             .arg("tests/accessibility.py")
@@ -608,17 +687,32 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
             .unwrap();
         let adjustment = nav_scroll.vadjustment();
         let frames_copy = frames.clone();
+        let sampling = glib::MainLoop::new(None, false);
+        let stop_sampling = sampling.clone();
         win.add_tick_callback(move |_, clock| {
             let mut samples = frames_copy.borrow_mut();
             samples.push(clock.frame_time());
             adjustment.set_value((samples.len() * 12) as f64);
             if samples.len() == 121 {
+                stop_sampling.quit();
                 glib::ControlFlow::Break
             } else {
                 glib::ControlFlow::Continue
             }
         });
-        wait(|| frames.borrow().len() == 121)?;
+        let timeout = glib::timeout_add_local_once(
+            Duration::from_secs(30),
+            glib::clone!(
+                #[strong]
+                sampling,
+                move || sampling.quit()
+            ),
+        );
+        sampling.run();
+        if frames.borrow().len() != 121 {
+            return Err("Scroll frame sampling timed out".into());
+        }
+        timeout.remove();
         let mut deltas = frames
             .borrow()
             .windows(2)
@@ -645,7 +739,16 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         let hz: f64 = std::str::from_utf8(&clock.stdout)?.trim().parse()?;
         let start = Instant::now();
         let ticks = cpu_ticks()?;
-        wait(|| start.elapsed() >= Duration::from_secs(30))?;
+        let idle = glib::MainLoop::new(None, false);
+        glib::timeout_add_local_once(
+            Duration::from_secs(30),
+            glib::clone!(
+                #[strong]
+                idle,
+                move || idle.quit()
+            ),
+        );
+        idle.run();
         eprintln!(
             "Idle CPU over 30 seconds {:.2}% of one core",
             (cpu_ticks()? - ticks) as f64 / hz / start.elapsed().as_secs_f64() * 100.
@@ -1001,13 +1104,161 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
     if scale == 1 {
         conversation_flows(&win, &editor, &get)?;
     }
+    if env::var_os("MATRIX_TEST_RESTART").is_some() {
+        let event = env::var("MATRIX_TEST_EVENT")?;
+        gtk::prelude::ActionGroupExt::activate_action(
+            &app,
+            "open-event",
+            Some(&("@peer:localhost", env::var("MATRIX_TEST_ROOM")?, &event).to_variant()),
+        );
+        wait(|| get("history-forward").is_sensitive() && messages.model().unwrap().n_items() > 0)?;
+        buffer.set_text("restart room draft");
+        gtk::prelude::WidgetExt::activate_action(
+            &win,
+            "win.open-thread",
+            Some(&event.to_variant()),
+        )?;
+        let reply = get("thread-reply").downcast::<gtk::Entry>().unwrap();
+        reply.set_text("restart thread draft");
+        let start = Instant::now();
+        wait(|| start.elapsed() > Duration::from_millis(650))?;
+        for entry in glib::user_data_dir()
+            .join("matrix-native-dev/accounts")
+            .read_dir()?
+        {
+            let bytes = std::fs::read(entry?.path().join("workspace.v1"))?;
+            assert!(!bytes.windows(7).any(|w| w == b"restart"));
+        }
+    }
     gtk::gio::bus_unown_name(owner);
     bus.unregister_object(registration)?;
     win.close();
     Ok(())
 }
 
-#[allow(deprecated, reason = "Message actions use GtkDialog")]
+fn exercise_long_message(
+    editor: &sourceview5::View,
+    get: &impl Fn(&str) -> gtk::Widget,
+) -> Result<(), backend::Failure> {
+    let timeline = get("timeline");
+    let list = timeline.clone().downcast::<gtk::ListView>().unwrap();
+    wait(|| list.model().unwrap().n_items() > 0 && get("send-message").is_sensitive())?;
+    get("show-bubbles")
+        .downcast::<adw::SwitchRow>()
+        .unwrap()
+        .set_active(false);
+    get("follow-live")
+        .downcast::<gtk::CheckButton>()
+        .unwrap()
+        .set_active(true);
+    eprintln!("Checking multiline composer and timeline");
+    let scroller = get("composer-scroll")
+        .downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    let buffer = editor.buffer();
+    let long = (0..60)
+        .map(|i| format!("Line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    buffer.set_text(&long);
+    buffer.place_cursor(&buffer.end_iter());
+    editor.grab_focus();
+    let adj = scroller.vadjustment();
+    wait(|| adj.upper() > adj.page_size() && adj.value() > 0.).map_err(|e| {
+        format!(
+            "{e} (composer height {}, scroll {}/{}, viewport {})",
+            editor.height(),
+            adj.value(),
+            adj.upper(),
+            adj.page_size()
+        )
+    })?;
+    let chat = list
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap()
+        .vadjustment();
+    let before = list.model().unwrap().n_items();
+    get("send-message")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    wait(|| {
+        list.model().unwrap().n_items() > before
+            && buffer.char_count() == 0
+            && chat.upper() - chat.page_size() - chat.value() < 4.
+    })
+    .map_err(|e| {
+        format!(
+            "{e} timeline {} -> {} rows, scroll {} of {} minus viewport {}, draft length {}",
+            before,
+            list.model().unwrap().n_items(),
+            chat.value(),
+            chat.upper(),
+            chat.page_size(),
+            buffer.char_count()
+        )
+    })?;
+    let last = list.model().unwrap().n_items() - 1;
+    list.emit_by_name::<()>("activate", &[&last]);
+    eprintln!("Checking inline edit");
+    get("message-edit")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    assert_eq!(
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .as_str(),
+        long
+    );
+    buffer.set_text("Edited inline");
+    get("send-message")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    wait(|| buffer.char_count() == 0).map_err(|e| {
+        format!(
+            "{e} editing: {}, {} characters remain",
+            get("connection-status")
+                .downcast::<gtk::Label>()
+                .unwrap()
+                .text(),
+            buffer.char_count()
+        )
+    })?;
+    list.emit_by_name::<()>("activate", &[&last]);
+    eprintln!("Checking emoji reaction");
+    get("message-react")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    let reactions = get("reaction-picker");
+    wait(|| reactions.is_mapped())?;
+    widget(&reactions, "emoji-choice-0")
+        .unwrap()
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    fn reacted(w: &gtk::Widget) -> bool {
+        if w.downcast_ref::<gtk::Label>()
+            .is_some_and(|l| l.text().contains("Edited inline") && l.text().contains("👍"))
+        {
+            return true;
+        }
+        let mut c = w.first_child();
+        while let Some(v) = c {
+            if reacted(&v) {
+                return true;
+            }
+            c = v.next_sibling();
+        }
+        false
+    }
+    wait(|| reacted(&timeline))?;
+    Ok(())
+}
+
 fn conversation_flows(
     win: &gtk::Window,
     editor: &sourceview5::View,
@@ -1040,17 +1291,57 @@ fn conversation_flows(
                 .unwrap();
             let dialog = button.root().and_downcast::<gtk::Window>().unwrap();
             button.emit_clicked();
-            wait(|| !dialog.is_visible())?;
+            wait(|| !dialog.is_visible()).map_err(|e| {
+                format!(
+                    "{e} while {kind}/{submit} for {account}: {}",
+                    get("conversation-status")
+                        .downcast::<gtk::Label>()
+                        .unwrap()
+                        .text()
+                )
+            })?;
             Ok(())
         };
     let probe = "@probe:localhost";
     let peer = "@peer:localhost";
     let banner = get("pending-invitations");
+    eprintln!("Checking DM, notification modes and mentions");
     run("dm", probe, peer, "dm")?;
     wait(|| banner.is_visible())?;
     run("invitations", peer, "", "accept")?;
     wait(|| details.text().contains(peer) && details.text().contains("End-to-end encrypted"))?;
     let room_id = details.text().lines().nth(1).unwrap().to_string();
+    let status = get("connection-status").downcast::<gtk::Label>().unwrap();
+    let modes = get("room-notifications")
+        .downcast::<gtk::DropDown>()
+        .unwrap();
+    for choice in [3, 2, 1, 0] {
+        modes.set_selected(choice);
+        wait(|| modes.is_sensitive() && status.text() == "Room notifications updated")
+            .map_err(|e| format!("{e} mode {choice}: {}", status.text()))?;
+    }
+    get("mark-room-unread")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    wait(|| status.text() == "Room marked unread")?;
+    let buf = editor.buffer();
+    buf.set_text("@pro");
+    buf.place_cursor(&buf.end_iter());
+    wait(|| widget(win.upcast_ref(), "mention-choice").is_some())?;
+    get("mention-choice")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    let mention = buf.text(&buf.start_iter(), &buf.end_iter(), false);
+    assert!(
+        attention::message(&mention)
+            .mentions
+            .unwrap()
+            .user_ids
+            .iter()
+            .any(|id| id.as_str() == probe)
+    );
     let event = env::var("MATRIX_TEST_EVENT")?;
     let fixture = matrix_sdk::ruma::RoomId::parse(env::var("MATRIX_TEST_ROOM")?)?;
     let link = fixture
@@ -1058,7 +1349,7 @@ fn conversation_flows(
         .to_string();
     editor
         .buffer()
-        .set_text(&format!("[Meeting notes]({link})"));
+        .set_text(&format!("{mention}[Meeting notes]({link})"));
     get("send-message")
         .downcast::<gtk::Button>()
         .unwrap()
@@ -1086,20 +1377,23 @@ fn conversation_flows(
     wait(|| linked(&timeline).is_some())?;
     let list = timeline.clone().downcast::<gtk::ListView>().unwrap();
     let last = list.model().unwrap().n_items() - 1;
-    list.emit_by_name::<()>("activate", &[&last]);
-    let dialog = || {
-        gtk::Window::list_toplevels().iter().find_map(|w| {
-            let w = w.clone().downcast::<gtk::Dialog>().ok()?;
-            (w.is_visible() && w.title().as_deref() == Some("Message actions")).then_some(w)
-        })
-    };
-    wait(|| dialog().is_some())?;
-    get("message-action-text")
-        .downcast::<gtk::Entry>()
+    let received = list
+        .model()
         .unwrap()
-        .set_text("I read the notes");
-    #[allow(deprecated)]
-    dialog().unwrap().response(gtk::ResponseType::Other(1));
+        .item(last)
+        .and_downcast::<glib::BoxedAnyObject>()
+        .unwrap();
+    assert!(timeline_view::mentions_user(&received, probe));
+    list.emit_by_name::<()>("activate", &[&last]);
+    get("message-reply")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    editor.buffer().set_text("I read the notes");
+    get("send-message")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
     fn has_excerpt(w: &gtk::Widget) -> bool {
         if let Some(l) = w.downcast_ref::<gtk::Label>()
             && l.text().contains("↳")
@@ -1121,7 +1415,9 @@ fn conversation_flows(
     linked(&timeline)
         .unwrap()
         .emit_by_name::<bool>("activate-link", &[&link]);
-    wait(|| details.text().contains(fixture.as_str()) && get("history-forward").is_visible())?;
+    wait(|| details.text().contains(fixture.as_str()) && get("history-forward").is_sensitive())?;
+    run("dm", probe, peer, "dm")?;
+    exercise_long_message(editor, get)?;
     run("create", probe, "Project handoff", "create")?;
     run("invite", probe, peer, "invite")?;
     wait(|| banner.is_visible())?;

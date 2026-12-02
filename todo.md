@@ -31,6 +31,18 @@
 - [x] Start or reopen a DM by Matrix ID, create an encrypted private room, choose the sending account, accept or decline an invitation, invite a user and leave a room.
 - [x] Preserve Markdown link destinations, linkify plain web URLs and route Matrix room, user and event links from the receiving account. Show a linked excerpt of a reply’s parent, fetching missing parent details when available.
 
+## Current daily-use milestone
+
+- [x] Add per-room notification modes, member completion, intentional Matrix mentions, and a manual unread flag.
+- [x] Persist room and thread drafts, tabs, active thread and message position for remembered accounts. Add navigation to the first unread message.
+- [x] Verify a full process restart through GTK, including restoration of both drafts.
+- [x] Measure release performance after reducing sync-time room scans and sidebar grouping work. With 24 rooms, first room display took 22.5 ms, scrolling p95 was 30.7 ms, idle CPU averaged 1.83% of a core, and two-account PSS was 270,456 KiB. Search p95 was 1,077 ms with concurrent test activity.
+- [x] With 1,000 rooms and roughly 10,000 seeded messages on the i7-1185G7, first room display was 53.7 ms, warm reopen 4.6–22.3 ms, and search p50/p95 251/294 ms. Scrolling p50/p95/max was 16.7/33.4/47.5 ms, idle CPU 1.30%, two-account PSS 345,398 KiB, and stored account data 69,388 KiB. These release timings precede the inline composer and menu redesign.
+- [ ] Bring p95 scroll timing, idle CPU and typical-account memory within the provisional targets. Both frame and idle measurements used a headless Mutter display.
+- [x] Render Markdown headings and tables, use inline reply/edit controls, a reusable emoji palette, file highlighting and one sidebar menu. Publish cached thread messages before fetching additional history.
+- [x] Send a 60-line message with bubbles off, verify that the insertion cursor scrolls and the timeline reaches its bottom, edit the message inline and verify a thumbs-up reaction on the rendered message in a disposable room.
+- [x] Verify the same edit and reaction in an encrypted DM, then restart in a separate process and restore the active conversation and both drafts.
+
 ## Remaining verification
 
 - [ ] Verify a paid LanguageTool response with a valid Premium API account. The request-contract and credential-storage tests use synthetic credentials.

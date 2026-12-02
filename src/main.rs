@@ -2,15 +2,18 @@
 mod accounts;
 mod actions;
 mod appearance;
+mod attention;
 mod avatars;
 mod backend;
 mod chats;
 mod conversations;
 mod desktop;
 mod editor;
+mod emoji;
 mod formatting;
 mod grammar;
 mod media;
+mod resume;
 mod search;
 mod session;
 mod sidebar;
@@ -44,6 +47,10 @@ struct State {
     events: Vec<Arc<matrix_sdk_ui::timeline::TimelineItem>>,
     pending_route: Option<(String, String, matrix_sdk::ruma::OwnedEventId)>,
     view_focus: Option<backend::Focus>,
+    hold_unread: bool,
+    read_boundary: Option<matrix_sdk::ruma::OwnedEventId>,
+    unread_count: u64,
+    after_receipt: bool,
     focus_event: Option<matrix_sdk::ruma::OwnedEventId>,
     generation: u64,
     watch: Option<JoinHandle<()>>,
@@ -77,6 +84,12 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         &css,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+    let workspace = resume::Workspace::default();
+    app.connect_shutdown(glib::clone!(
+        #[strong]
+        workspace,
+        move |_| workspace.flush()
+    ));
     let state = Rc::new(RefCell::new(State::default()));
     let (tx, mut rx) = futures_channel::mpsc::channel(32);
     runtime.spawn(session::resume(tx.clone()));
@@ -234,6 +247,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     list.set_widget_name("timeline");
     list.update_property(&[gtk::accessible::Property::Label("Room messages")]);
     let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
         .child(&list)
         .build();
@@ -291,20 +305,51 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     compose_row.set_margin_bottom(12);
     compose_row.add_css_class("card");
     compose_row.set_visible(false);
-    composer.set_top_margin(10);
-    composer.set_bottom_margin(10);
+    composer.set_top_margin(5);
+    composer.set_bottom_margin(5);
     composer.set_left_margin(4);
     let compose_overlay = gtk::Overlay::new();
     let placeholder = gtk::Label::builder()
         .label("Message…")
         .valign(gtk::Align::Start)
-        .margin_top(10)
+        .margin_top(5)
         .margin_start(4)
         .halign(gtk::Align::Start)
         .can_target(false)
         .build();
     placeholder.add_css_class("dim-label");
-    compose_overlay.set_child(Some(&composer));
+    let input_scroll = gtk::ScrolledWindow::builder()
+        .child(&composer)
+        .hexpand(true)
+        .propagate_natural_height(true)
+        .min_content_height(30)
+        .max_content_height(144)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    input_scroll.set_widget_name("composer-scroll");
+    let scroll_pending = Rc::new(std::cell::Cell::new(false));
+    buffer.connect_cursor_position_notify(glib::clone!(
+        #[weak]
+        composer,
+        move |buf| {
+            if !composer.is_mapped() || scroll_pending.replace(true) {
+                return;
+            }
+            composer.add_tick_callback(glib::clone!(
+                #[strong]
+                scroll_pending,
+                #[strong]
+                buf,
+                move |view, _| {
+                    scroll_pending.set(false);
+                    view.scroll_mark_onscreen(&buf.get_insert());
+                    glib::ControlFlow::Break
+                }
+            ));
+        }
+    ));
+    compose_overlay.set_hexpand(true);
+    compose_overlay.set_child(Some(&input_scroll));
     compose_overlay.add_overlay(&placeholder);
     buffer.connect_changed(glib::clone!(
         #[strong]
@@ -320,15 +365,11 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         buffer,
         move |view| placeholder.set_visible(buffer.char_count() == 0 && !view.has_focus())
     ));
-    compose_row.append(
-        &gtk::ScrolledWindow::builder()
-            .hexpand(true)
-            .propagate_natural_height(true)
-            .max_content_height(140)
-            .min_content_height(42)
-            .child(&compose_overlay)
-            .build(),
-    );
+    let entry_column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let inline = actions::Inline::new(&composer);
+    entry_column.append(&inline.bar);
+    entry_column.append(&compose_overlay);
+    compose_row.append(&entry_column);
     let send = gtk::Button::builder()
         .icon_name("mail-send-symbolic")
         .tooltip_text("Send message")
@@ -336,11 +377,10 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         .build();
     send.add_css_class("circular");
     send.add_css_class("suggested-action");
-    let picker = gtk::EmojiChooser::new();
-    picker.connect_emoji_picked(glib::clone!(
+    let picker = emoji::palette(glib::clone!(
         #[strong]
         buffer,
-        move |_, emoji| buffer.insert_at_cursor(emoji)
+        move |emoji| buffer.insert_at_cursor(emoji)
     ));
     let emoji = gtk::MenuButton::builder()
         .icon_name("face-smile-symbolic")
@@ -351,11 +391,43 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     emoji.add_css_class("flat");
     compose_row.append(&emoji);
     grammar::install(&buffer, &writing, runtime.clone());
+    buffer.connect_changed(glib::clone!(
+        #[strong]
+        inline,
+        #[strong]
+        workspace,
+        #[strong]
+        state,
+        move |buf| {
+            if inline.editing() {
+                return;
+            }
+            let Ok(s) = state.try_borrow() else { return };
+            if let Some((a, r)) = &s.selected {
+                workspace.change(a, |saved| {
+                    let id = r.room_id().to_string();
+                    let text = buf.text(&buf.start_iter(), &buf.end_iter(), true);
+                    if text.is_empty() {
+                        saved.drafts.remove(&id);
+                    } else {
+                        saved.drafts.insert(id, text.to_string());
+                    }
+                });
+            }
+        }
+    ));
+    attention::rooms(&details, state.clone(), runtime.clone(), &status);
+    attention::completion(&conversation, &buffer, state.clone(), runtime.clone());
     editor::configure(&composer, &buffer, &send, &writing, &conversation);
     send.set_widget_name("send-message");
     compose_row.append(&send);
     conversation.append(&compose_row);
-    let thread = thread_view::ThreadView::new(&conversation, runtime.clone(), avatars.clone());
+    let thread = thread_view::ThreadView::new(
+        &conversation,
+        runtime.clone(),
+        avatars.clone(),
+        workspace.clone(),
+    );
     let thread_size = adw::BreakpointBin::builder()
         .child(&thread.split)
         .width_request(280)
@@ -492,8 +564,25 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         }
     ));
     writing.append(&follow_send);
-    let latest = gtk::Button::with_label("Jump to latest");
+    let follow_live = gtk::CheckButton::with_label("Always scroll to new messages in a live chat");
+    follow_live.set_widget_name("follow-live");
+    let file = glib::user_config_dir().join("matrix-native-dev/follow-live");
+    follow_live.set_active(std::fs::read_to_string(&file).is_ok_and(|s| s == "true"));
+    follow_live.connect_toggled(move |w| {
+        if let Err(e) = std::fs::create_dir_all(file.parent().unwrap())
+            .and_then(|_| std::fs::write(&file, w.is_active().to_string()))
+        {
+            glib::g_warning!("matrix-native", "Cannot save follow preference: {e}");
+        }
+    });
+    writing.append(&follow_live);
+    let latest = gtk::Button::builder()
+        .icon_name("go-bottom-symbolic")
+        .tooltip_text("Jump to latest")
+        .build();
     send.connect_clicked(glib::clone!(
+        #[strong]
+        inline,
         #[strong]
         follow_send,
         #[strong]
@@ -522,13 +611,11 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                 return;
             };
             let generation = s.generation;
-            let message =
-                matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_markdown(
-                    text.clone(),
-                );
-            let task = runtime.spawn(async move { timeline.send(message.into()).await });
+            let task = inline.send(timeline, text.clone(), &runtime);
             button.set_sensitive(false);
             glib::spawn_future_local(glib::clone!(
+                #[strong]
+                inline,
                 #[strong]
                 follow_send,
                 #[strong]
@@ -552,10 +639,10 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                                 && buffer.text(&buffer.start_iter(), &buffer.end_iter(), true)
                                     == text
                             {
-                                buffer.set_text("");
+                                inline.sent();
                             }
                             if generation == state.borrow().generation && follow_send.is_active() {
-                                if latest.is_visible() {
+                                if state.borrow().view_focus.is_some() {
                                     latest.emit_clicked();
                                 } else if let Some(last) = model.n_items().checked_sub(1) {
                                     list.scroll_to(last, gtk::ListScrollFlags::NONE, None);
@@ -565,15 +652,21 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         Ok(Err(e)) => status.set_text(&e.to_string()),
                         Err(e) => status.set_text(&e.to_string()),
                     }
-                    button.set_sensitive(true);
+                    if generation == state.borrow().generation {
+                        button.set_sensitive(true);
+                    }
                 }
             ));
         }
     ));
-    let newer = gtk::Button::with_label("Load later messages");
+    let newer = gtk::Button::builder()
+        .icon_name("go-down-symbolic")
+        .tooltip_text("Load later messages")
+        .build();
     newer.set_widget_name("history-forward");
-    newer.set_visible(false);
-    conversation.prepend(&newer);
+    newer.set_sensitive(false);
+    newer.add_css_class("flat");
+    room_header.insert_child_after(&newer, Some(&heading));
     newer.connect_clicked(glib::clone!(
         #[strong]
         state,
@@ -592,50 +685,63 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             }
         }
     ));
-    latest.set_visible(false);
-    conversation.prepend(&latest);
-    let chats = chats::Chats::new(glib::clone!(
-        #[strong]
-        thread,
-        #[strong]
-        state,
-        #[strong]
-        buffer,
-        #[strong]
-        compose_row,
-        #[strong]
-        content_stack,
-        #[strong]
-        model,
-        #[strong]
-        heading,
-        #[strong]
-        info,
-        move || {
-            thread.close();
-            let mut s = state.borrow_mut();
-            if let Some((a, r)) = s.selected.take() {
-                s.drafts.insert(
-                    (a, r.room_id().to_string()),
-                    buffer
-                        .text(&buffer.start_iter(), &buffer.end_iter(), true)
-                        .to_string(),
-                );
+    latest.set_sensitive(false);
+    latest.add_css_class("flat");
+    room_header.insert_child_after(&latest, Some(&newer));
+    let chats = chats::Chats::new(
+        workspace.clone(),
+        glib::clone!(
+            #[strong]
+            thread,
+            #[strong]
+            state,
+            #[strong]
+            buffer,
+            #[strong]
+            compose_row,
+            #[strong]
+            content_stack,
+            #[strong]
+            model,
+            #[strong]
+            heading,
+            #[strong]
+            info,
+            #[strong]
+            inline,
+            #[strong]
+            latest,
+            #[strong]
+            newer,
+            move || {
+                latest.set_sensitive(false);
+                newer.set_sensitive(false);
+                inline.cancel();
+                thread.close();
+                let mut s = state.borrow_mut();
+                if let Some((a, r)) = s.selected.take() {
+                    s.drafts.insert(
+                        (a, r.room_id().to_string()),
+                        buffer
+                            .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                            .to_string(),
+                    );
+                }
+                if let Some(t) = s.watch.take() {
+                    t.abort();
+                }
+                s.generation += 1;
+                s.timeline = None;
+                s.events.clear();
+                model.remove_all();
+                buffer.set_text("");
+                compose_row.set_visible(false);
+                content_stack.set_visible_child_name("welcome");
+                heading.set_text("Matrix");
+                info.set_visible(false);
             }
-            if let Some(t) = s.watch.take() {
-                t.abort();
-            }
-            s.generation += 1;
-            s.timeline = None;
-            s.events.clear();
-            model.remove_all();
-            buffer.set_text("");
-            compose_row.set_visible(false);
-            content_stack.set_visible_child_name("welcome");
-            heading.set_text("Matrix");
-            info.set_visible(false);
-        }
-    ));
+        ),
+    );
     let open: search::Open = Rc::new(glib::clone!(
         #[strong]
         state,
@@ -659,11 +765,48 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         chats,
         #[strong]
         thread,
+        #[strong]
+        workspace,
+        #[strong]
+        inline,
+        #[strong]
+        composer,
+        #[strong]
+        send,
         move |room: Room, target: Option<backend::Focus>| {
             if let Some(backend::Focus::Thread(root)) = target {
-                thread.open(room, root);
+                thread.open(room, root, &state.borrow().events);
                 return;
             }
+            let client = room.client();
+            let account_id = client.user_id().unwrap().as_str();
+            let switching = state
+                .borrow()
+                .selected
+                .as_ref()
+                .is_none_or(|(a, r)| a != account_id || r.room_id() != room.room_id());
+            let target = target.or_else(|| {
+                if switching {
+                    workspace
+                        .get(account_id, |s| {
+                            s.anchors.get(room.room_id().as_str()).cloned()
+                        })
+                        .flatten()
+                        .map(backend::Focus::Event)
+                } else {
+                    None
+                }
+            });
+            if let Some(backend::Focus::Event(id)) = &target {
+                workspace.change(account_id, |s| {
+                    s.anchors.insert(room.room_id().to_string(), id.clone());
+                });
+            } else {
+                workspace.change(account_id, |s| {
+                    s.anchors.remove(room.room_id().as_str());
+                });
+            }
+            inline.cancel();
             thread.close();
             chats.select(&room);
             if pane.is_collapsed() {
@@ -672,6 +815,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             let account = room.client().user_id().unwrap().to_string();
             content_stack.set_visible_child_name("room");
             compose_row.set_visible(true);
+            composer.grab_focus();
             let title = backend::room_name(&room);
             heading.set_text(&title);
             let security = room.encryption_state();
@@ -701,10 +845,15 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         .to_string(),
                 );
             }
+            let saved = workspace
+                .get(&account, |v| v.drafts.get(room.room_id().as_str()).cloned())
+                .flatten();
             buffer.set_text(
                 s.drafts
                     .get(&(account.clone(), room.room_id().to_string()))
-                    .map_or("", String::as_str),
+                    .map(String::as_str)
+                    .or(saved.as_deref())
+                    .unwrap_or(""),
             );
             if let Some(task) = s.watch.take() {
                 task.abort();
@@ -714,6 +863,10 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             s.recent.push_front(key);
             s.recent.truncate(40);
             s.events.clear();
+            s.hold_unread = false;
+            s.read_boundary = None;
+            s.unread_count = 0;
+            s.after_receipt = false;
             s.view_focus = target.clone();
             s.focus_event = match &target {
                 Some(backend::Focus::Event(id)) => Some(id.clone()),
@@ -721,9 +874,10 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             };
             s.generation += 1;
             s.timeline = None;
+            send.set_sensitive(false);
             model.remove_all();
-            newer.set_visible(matches!(target, Some(backend::Focus::Event(_))));
-            latest.set_visible(target.is_some());
+            newer.set_sensitive(matches!(target, Some(backend::Focus::Event(_))));
+            latest.set_sensitive(true);
             if let Some(select) = &s.select_sidebar_room {
                 select(&room);
             }
@@ -742,7 +896,99 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         }
     ));
     chats.connect(&open);
+    let unread_jump = gtk::Button::with_label("Jump to first unread");
+    unread_jump.set_widget_name("first-unread");
+    details.append(&unread_jump);
+    unread_jump.connect_clicked(glib::clone!(
+        #[strong]
+        state,
+        #[strong]
+        open,
+        #[strong]
+        list,
+        #[strong]
+        status,
+        #[strong]
+        info_pop,
+        move |_| {
+            info_pop.popdown();
+            let s = state.borrow();
+            let Some((_, room)) = s.selected.clone() else {
+                return;
+            };
+            if let Some(id) = s.read_boundary.clone() {
+                drop(s);
+                open(room, Some(backend::Focus::Event(id)));
+                state.borrow_mut().after_receipt = true;
+            } else if s.unread_count > 0 && !s.events.is_empty() {
+                let index = s
+                    .events
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, i)| {
+                        i.as_event()
+                            .is_some_and(|e| !e.is_own() && e.content().as_message().is_some())
+                    })
+                    .take(s.unread_count as usize)
+                    .last()
+                    .map_or(0, |(i, _)| i);
+                list.scroll_to(index as u32, gtk::ListScrollFlags::FOCUS, None);
+                status.set_text("Showing unread messages in loaded history");
+            } else {
+                status.set_text("No unread messages with a known position");
+            }
+        }
+    ));
+    adjustment.connect_value_changed(glib::clone!(
+        #[strong]
+        state,
+        #[strong]
+        workspace,
+        #[weak]
+        scroll,
+        move |adj| {
+            let Ok(s) = state.try_borrow() else { return };
+            let Some((owner, room)) = &s.selected else {
+                return;
+            };
+            if s.timeline.is_none() || !scroll.is_mapped() {
+                return;
+            }
+            let id = room.room_id().as_str();
+            let mut anchor = None;
+            if s.view_focus.is_some() || adj.upper() - adj.page_size() - adj.value() > 24. {
+                let mut picked =
+                    scroll.pick(f64::from(scroll.width()) * 0.5, 4., gtk::PickFlags::DEFAULT);
+                while let Some(w) = picked {
+                    if let Ok(event) = matrix_sdk::ruma::EventId::parse(w.widget_name()) {
+                        anchor = Some(event);
+                        break;
+                    }
+                    picked = w.parent();
+                }
+                if anchor.is_none() {
+                    return;
+                }
+            }
+            if workspace.get(owner, |v| v.anchors.get(id) != anchor.as_ref()) == Some(true) {
+                workspace.change(owner, |v| {
+                    if let Some(e) = anchor {
+                        v.anchors.insert(id.to_owned(), e);
+                    } else {
+                        v.anchors.remove(id);
+                    }
+                });
+            }
+        }
+    ));
     latest.connect_clicked(glib::clone!(
+        #[strong]
+        adjustment,
+        #[strong]
+        list,
+        #[strong]
+        model,
         #[strong]
         open,
         #[strong]
@@ -750,7 +996,12 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         move |_| {
             let room = state.borrow().selected.as_ref().map(|(_, r)| r.clone());
             if let Some(room) = room {
-                open(room, None);
+                if state.borrow().view_focus.is_some() {
+                    open(room, None);
+                } else if let Some(last) = model.n_items().checked_sub(1) {
+                    list.scroll_to(last, gtk::ListScrollFlags::NONE, None);
+                    adjustment.set_value((adjustment.upper() - adjustment.page_size()).max(0.));
+                }
             }
         }
     ));
@@ -774,19 +1025,19 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             let layout = settings
                 .gtk_decoration_layout()
                 .unwrap_or_else(|| ":close".into());
-            if layout.split([',', ':']).any(|s| s == "minimize") {
-                titlebar.set_decoration_layout(None);
-                return;
-            }
             let (left, right) = layout.split_once(':').unwrap_or(("", layout.as_str()));
             let mut sides = [left.to_owned(), right.to_owned()];
             let side = usize::from(!left.split(',').any(|s| s == "close"));
             let mut buttons: Vec<_> = sides[side].split(',').filter(|s| !s.is_empty()).collect();
-            let pos = buttons
-                .iter()
-                .position(|s| matches!(*s, "close" | "maximize"))
-                .unwrap_or(buttons.len());
-            buttons.insert(pos, "minimize");
+            for control in ["minimize", "maximize"] {
+                if !layout.split([',', ':']).any(|s| s == control) {
+                    let pos = buttons
+                        .iter()
+                        .position(|s| *s == "close" || control == "minimize" && *s == "maximize")
+                        .unwrap_or(buttons.len());
+                    buttons.insert(pos, control);
+                }
+            }
             sides[side] = buttons.join(",");
             titlebar.set_decoration_layout(Some(&sides.join(":")));
         }
@@ -809,7 +1060,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                 room,
                 target.and_then(|v| v.str()).and_then(|s| s.parse().ok()),
             ) {
-                thread.open(room, id);
+                thread.open(room, id, &state.borrow().events);
             }
         }
     ));
@@ -901,6 +1152,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         open.clone(),
         runtime.clone(),
         &status,
+        inline,
     );
     conversations::install(
         &window,
@@ -928,12 +1180,15 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     );
     let dismiss_search = search::install(
         &window,
+        &composer,
         &overlay,
         state.clone(),
         open.clone(),
         runtime.clone(),
     );
     let verification_window = window.clone();
+    let mut last_restored = 0;
+    let mut restored_generation = 0;
     glib::spawn_future_local(async move {
         while let Some(update) = rx.next().await {
             match update {
@@ -961,6 +1216,27 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     preferences.set_visible(false);
                     let name = account.name();
                     let rooms = account.client.joined_rooms();
+                    let mut restore_view = None;
+                    if let Some(id) = account.id
+                        && !state.borrow().accounts.contains_key(&name)
+                    {
+                        match runtime.spawn_blocking(move || resume::File::load(id)).await {
+                            Ok(Ok((file, saved))) => {
+                                if restored {
+                                    restore_view = Some(saved.clone());
+                                }
+                                workspace.insert(name.clone(), file, saved);
+                            }
+                            result => status.set_text(&format!(
+                                "Could not restore workspace: {}",
+                                match result {
+                                    Err(e) => e.to_string(),
+                                    Ok(Err(e)) => e.to_string(),
+                                    _ => unreachable!(),
+                                }
+                            )),
+                        }
+                    }
                     let mut s = state.borrow_mut();
                     if s.accounts.contains_key(&name) {
                         status.set_text("Account already active");
@@ -994,11 +1270,42 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     ));
                     s.accounts.insert(name.clone(), (account, task));
                     if !paused {
-                        s.rooms.insert(name, rooms);
+                        s.rooms.insert(name.clone(), rooms.clone());
                     }
                     drop(s);
                     refresh_accounts();
                     (sidebar.refresh)();
+                    if !paused && let Some(saved) = restore_view {
+                        for id in &saved.tabs {
+                            if let Some(r) = rooms.iter().find(|r| r.room_id().as_str() == id) {
+                                chats.add(r, false);
+                            }
+                        }
+                        if state.borrow().generation == restored_generation
+                            && saved.selected_at > last_restored
+                            && state.borrow().pending_route.is_none()
+                            && let Some(r) = rooms
+                                .iter()
+                                .find(|r| Some(r.room_id().as_str()) == saved.active.as_deref())
+                        {
+                            last_restored = saved.selected_at;
+                            open(
+                                r.clone(),
+                                saved
+                                    .anchors
+                                    .get(r.room_id().as_str())
+                                    .cloned()
+                                    .map(backend::Focus::Event),
+                            );
+                            restored_generation = state.borrow().generation;
+                            workspace.change(&name, |s| s.selected_at = saved.selected_at);
+                            if let Some((id, root)) = saved.thread
+                                && id == r.room_id().as_str()
+                            {
+                                thread.open(r.clone(), root, &[]);
+                            }
+                        }
+                    }
                 }
                 Update::Paused(name, paused) => {
                     dismiss_search();
@@ -1049,6 +1356,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     });
                 }
                 Update::Removed(name) => {
+                    workspace.forget(&name);
                     if state
                         .borrow()
                         .selected
@@ -1119,15 +1427,27 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     status.set_text(&msg);
                     toast.add_toast(adw::Toast::new(&msg));
                 }
+                Update::ReadBoundary(g, id, count) => {
+                    let mut s = state.borrow_mut();
+                    if s.generation == g {
+                        s.read_boundary = id;
+                        s.unread_count = count;
+                    }
+                }
                 Update::Timeline(g, t, lines) if g == state.borrow().generation => {
                     let mut s = state.borrow_mut();
                     let first = s.timeline.is_none();
+                    if first {
+                        send.set_sensitive(true);
+                    }
                     let stick =
                         adjustment.upper() - adjustment.page_size() - adjustment.value() < 24.;
                     let changed_last = s.events.last().map(|i| i.unique_id())
                         != lines.last().map(|i| i.unique_id());
-                    let at_live_end = !latest.is_visible() && (stick || first);
+                    let at_live_end =
+                        s.view_focus.is_none() && (stick || first || follow_live.is_active());
                     if at_live_end
+                        && !s.hold_unread
                         && changed_last
                         && verification_window.is_active()
                         && verification_window.is_visible()
@@ -1148,6 +1468,21 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         if let Some(index) = lines.iter().position(|item| {
                             item.as_event().and_then(|e| e.event_id()) == Some(&id)
                         }) {
+                            let index = if s.after_receipt {
+                                s.after_receipt = false;
+                                lines
+                                    .iter()
+                                    .enumerate()
+                                    .skip(index + 1)
+                                    .find(|(_, i)| {
+                                        i.as_event().is_some_and(|e| {
+                                            !e.is_own() && e.content().as_message().is_some()
+                                        })
+                                    })
+                                    .map_or(index, |(i, _)| i)
+                            } else {
+                                index
+                            };
                             list.scroll_to(
                                 index as u32,
                                 gtk::ListScrollFlags::FOCUS | gtk::ListScrollFlags::SELECT,
@@ -1166,6 +1501,26 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         }
                     } else if at_live_end && changed_last && !lines.is_empty() {
                         list.scroll_to(lines.len() as u32 - 1, gtk::ListScrollFlags::NONE, None);
+                        let frames = std::cell::Cell::new(0);
+                        list.add_tick_callback(glib::clone!(
+                            #[strong]
+                            adjustment,
+                            #[strong]
+                            state,
+                            move |_, _| {
+                                if state.borrow().generation == g {
+                                    adjustment.set_value(
+                                        (adjustment.upper() - adjustment.page_size()).max(0.),
+                                    );
+                                    // GTK measures tall rows and resizes the composer on subsequent frames.
+                                    frames.set(frames.get() + 1);
+                                    if frames.get() < 5 {
+                                        return glib::ControlFlow::Continue;
+                                    }
+                                }
+                                glib::ControlFlow::Break
+                            }
+                        ));
                     }
                     s.events = lines;
                 }

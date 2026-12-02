@@ -22,6 +22,9 @@ if [ -n "${MATRIX_TEST_PORTAL_DENIAL:-}" ]; then
     trap 'kill "$portal_pid" 2>/dev/null || true' EXIT
     gdbus wait --session --timeout=10 org.freedesktop.portal.Desktop
     "$@"
+elif [ -n "${MATRIX_TEST_RESTART:-}" ]; then
+    "$@"
+    MATRIX_TEST_REOPEN=1 "$1" --ignored --test-threads=1 gui_tests::native_send_and_history --nocapture
 else
     exec "$@"
 fi

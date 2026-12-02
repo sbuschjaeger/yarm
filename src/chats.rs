@@ -13,13 +13,14 @@ type WeakOpen = Weak<dyn Fn(Room, Option<crate::backend::Focus>)>;
 pub(super) struct Chats {
     pub bar: gtk::Box,
     tabs: gtk::Box,
+    workspace: crate::resume::Workspace,
     entries: TabEntries,
     open: Rc<RefCell<Option<WeakOpen>>>,
     empty: Rc<dyn Fn()>,
 }
 
 impl Chats {
-    pub fn new(empty: impl Fn() + 'static) -> Self {
+    pub fn new(workspace: crate::resume::Workspace, empty: impl Fn() + 'static) -> Self {
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         bar.add_css_class("chat-tabs");
         let tabs = gtk::Box::builder()
@@ -46,6 +47,7 @@ impl Chats {
         Self {
             bar,
             tabs,
+            workspace,
             entries: Default::default(),
             open: Default::default(),
             empty: Rc::new(empty),
@@ -60,12 +62,26 @@ impl Chats {
         }
     }
     pub fn select(&self, room: &Room) {
+        self.add(room, true);
+        let id = room.room_id().to_string();
+        self.workspace
+            .change(room.client().user_id().unwrap().as_str(), |s| {
+                if !s.tabs.contains(&id) {
+                    s.tabs.push(id.clone());
+                }
+                s.active = Some(id);
+                s.selected_at = glib::real_time();
+            });
+    }
+    pub fn add(&self, room: &Room, active: bool) {
         let mut entries = self.entries.borrow_mut();
         let mut existing = None;
         for (r, tab) in entries.iter() {
-            tab.remove_css_class("active-chat");
-            if let Some(pick) = tab.first_child() {
-                pick.update_state(&[gtk::accessible::State::Selected(Some(false))]);
+            if active {
+                tab.remove_css_class("active-chat");
+                if let Some(pick) = tab.first_child() {
+                    pick.update_state(&[gtk::accessible::State::Selected(Some(false))]);
+                }
             }
             if r.room_id() == room.room_id() && r.client().user_id() == room.client().user_id() {
                 existing = Some(tab.clone());
@@ -113,6 +129,9 @@ impl Chats {
             entries.push((room.clone(), tab.clone()));
             tab
         });
+        if !active {
+            return;
+        }
         tab.add_css_class("active-chat");
         if let Some(pick) = tab.first_child() {
             pick.update_state(&[gtk::accessible::State::Selected(Some(true))]);
@@ -157,7 +176,14 @@ impl Chats {
         let Some(i) = entries.iter().position(|(_, t)| t == tab) else {
             return;
         };
-        entries.remove(i);
+        let (room, _) = entries.remove(i);
+        self.workspace
+            .change(room.client().user_id().unwrap().as_str(), |s| {
+                s.tabs.retain(|id| id != room.room_id().as_str());
+                if s.active.as_deref() == Some(room.room_id().as_str()) {
+                    s.active = None;
+                }
+            });
         self.tabs.remove(tab);
         let next = entries
             .get(i.min(entries.len().saturating_sub(1)))

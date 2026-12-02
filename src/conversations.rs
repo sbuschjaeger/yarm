@@ -202,6 +202,7 @@ impl Controls {
         pending.set_visible(invitations);
         body.append(&pending);
         let error = gtk::Label::builder().wrap(true).xalign(0.).build();
+        error.set_widget_name("conversation-status");
         body.append(&error);
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         buttons.set_halign(gtk::Align::End);

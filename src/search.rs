@@ -46,6 +46,7 @@ fn matches(text: &str, query: &str) -> bool {
 
 pub(super) fn install(
     window: &gtk::ApplicationWindow,
+    composer: &sourceview5::View,
     overlay: &gtk::Overlay,
     state: Rc<RefCell<State>>,
     open: Open,
@@ -431,8 +432,14 @@ pub(super) fn install(
         prior,
         #[strong]
         dismiss,
+        #[weak]
+        composer,
         move || {
             dismiss();
+            if composer.is_mapped() {
+                composer.grab_focus();
+                return;
+            }
             if let Some(widget) = prior.borrow_mut().take() {
                 widget.grab_focus();
             }

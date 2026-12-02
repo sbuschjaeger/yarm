@@ -7,6 +7,7 @@ use std::{error::Error, sync::Arc, time::Duration};
 pub type Failure = Box<dyn Error + Send + Sync>;
 pub enum Update {
     Connectivity(String, bool),
+    ReadBoundary(u64, Option<OwnedEventId>, u64),
     Account {
         account: crate::session::Account,
         restored: bool,
@@ -146,7 +147,8 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
         }
     }
     let mut settings = SyncSettings::default();
-    let mut previous = None;
+    let mut signatures = std::collections::BTreeMap::new();
+    let mut initialized = false;
     let mut online = None;
     loop {
         match client.sync_once(settings.clone()).await {
@@ -157,30 +159,43 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
                         .await;
                 }
                 settings = settings.token(batch.next_batch);
-                let mut rooms = client.joined_rooms();
-                rooms.sort_by_key(|r| (r.name(), r.room_id().to_owned()));
-                let signature: Vec<_> = rooms
-                    .iter()
-                    .map(|r| {
-                        (
-                            r.room_id().to_owned(),
-                            room_name(r),
-                            r.num_unread_messages(),
-                            r.num_unread_mentions(),
-                            r.recency_stamp(),
-                        )
-                    })
-                    .collect();
-                let signature = (
-                    signature,
-                    client
-                        .invited_rooms()
+                let full = !initialized || !batch.account_data.is_empty();
+                let mut changed = !initialized;
+                let signature = |r: &Room| {
+                    (
+                        r.state(),
+                        room_name(r),
+                        r.num_unread_messages(),
+                        r.num_unread_mentions(),
+                        r.recency_stamp(),
+                        r.is_marked_unread(),
+                        r.cached_user_defined_notification_mode(),
+                    )
+                };
+                let mut compare = |r: Room| {
+                    let value = signature(&r);
+                    if signatures.get(r.room_id()) != Some(&value) {
+                        changed = true;
+                        signatures.insert(r.room_id().to_owned(), value);
+                    }
+                };
+                if full {
+                    for r in client
+                        .joined_rooms()
                         .into_iter()
-                        .map(|r| r.room_id().to_owned())
-                        .collect::<std::collections::BTreeSet<_>>(),
-                );
-                if previous.as_ref() != Some(&signature) {
-                    previous = Some(signature);
+                        .chain(client.invited_rooms())
+                    {
+                        compare(r);
+                    }
+                }
+                for id in batch.rooms.iter_all_room_ids() {
+                    if let Some(r) = client.get_room(id) {
+                        compare(r);
+                    }
+                }
+                initialized = true;
+                if changed {
+                    let rooms = client.joined_rooms();
                     if output
                         .send(Update::Rooms(account.clone(), rooms))
                         .await
@@ -203,7 +218,7 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
                 {
                     return;
                 }
-                previous = None;
+                initialized = false;
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
@@ -226,6 +241,31 @@ pub enum Focus {
 pub async fn watch(room: Room, generation: u64, target: Option<Focus>, mut output: Sender<Update>) {
     use matrix_sdk_ui::timeline::{TimelineEventFocusThreadMode, TimelineFocus};
     let thread = matches!(target, Some(Focus::Thread(_)));
+    if !thread {
+        use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType};
+        let count = room.num_unread_messages();
+        let mut newest = None;
+        if count > 0 || room.is_marked_unread() {
+            for kind in [ReceiptType::ReadPrivate, ReceiptType::Read] {
+                for scope in [ReceiptThread::Main, ReceiptThread::Unthreaded] {
+                    if let Ok(Some((id, r))) = room
+                        .load_user_receipt(kind.clone(), &scope, room.client().user_id().unwrap())
+                        .await
+                        && newest.as_ref().is_none_or(|(ts, _)| r.ts > *ts)
+                    {
+                        newest = Some((r.ts, id));
+                    }
+                }
+            }
+        }
+        let _ = output
+            .send(Update::ReadBoundary(
+                generation,
+                newest.map(|(_, id)| id),
+                count,
+            ))
+            .await;
+    }
     let builder = room.timeline_builder();
     let builder = match target {
         Some(Focus::Thread(thread_id)) => builder.with_focus(TimelineFocus::Thread { thread_id }),
@@ -245,13 +285,19 @@ pub async fn watch(room: Room, generation: u64, target: Option<Focus>, mut outpu
             return;
         }
     };
-    if thread && let Err(e) = timeline.paginate_backwards(40).await {
-        let _ = output.send(Update::Status(e.to_string())).await;
-    }
     let (mut items, stream) = timeline.subscribe().await;
     futures_util::pin_mut!(stream);
     let mut fetched = std::collections::HashSet::new();
     let mut fetches = tokio::task::JoinSet::new();
+    if thread {
+        let t = timeline.clone();
+        let mut out = output.clone();
+        fetches.spawn(async move {
+            if let Err(e) = t.paginate_backwards(40).await {
+                let _ = out.send(Update::Status(e.to_string())).await;
+            }
+        });
+    }
     loop {
         for event in items.iter().rev().filter_map(|i| i.as_event()) {
             if fetches.len() >= 3 {

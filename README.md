@@ -2,7 +2,13 @@
 
 Build and launch with `cargo run --locked`. Choose **Add account** on the welcome screen or open **Preferences** from the sidebar menu. Enter the homeserver URL and username, then sign in. **Remember session** stores the Matrix session and the key for its encrypted SQLite store and search index in Secret Service. Clear the checkbox for a temporary session. Additional sign-ins add accounts to the same sidebar.
 
-Use **+** beside the **Rooms** heading to start a direct message, create a private encrypted room, or open a room ID, alias, or Matrix link. Choose the account that should act. Pending invitations appear above the room filter. Open **Room details** to invite someone or leave the room.
+Use the **Rooms** menu to start a direct message, create a private encrypted room, or open a room ID, alias, or Matrix link. Choose the account that should act. Pending invitations appear above the room filter. Open **Room details** to invite someone or leave the room.
+
+In **Room details → Notifications**, choose **Account default**, **All messages**, **Mentions only**, or **Mute** separately for each account and room. **Mark unread** keeps the room flagged while you continue to view it. **Jump to first unread** uses the read receipt from when you opened the room. When the server has no receipt, the client uses the unread count and loaded history.
+
+Type `@` followed by a member’s name or Matrix ID in the room composer and select a suggestion to insert an intentional mention. The recipient’s notification rules determine whether it alerts them.
+
+With **Remember session** enabled, the client saves room and thread drafts, open tabs, and the reading position in an encrypted workspace file under that account. Temporary accounts keep these details in memory. A restored history position points to the message you were reading.
 
 Web links open in your browser. Matrix room and event links open under the account that received the message. For a room you have yet to join, review the account and confirm. Click a reply excerpt to jump to the original message.
 
@@ -16,7 +22,7 @@ For LanguageTool Premium, open **Preferences → Composer → Grammar**, enable 
 
 Drop a room on the upper or lower half of another room to place it before or after that room. The sidebar menu also offers **Move room up** and **Move room down**. Moving a room this way selects manual ordering.
 
-The composer supports Markdown, including **bold**, *italic* and inline code. The ellipsis beside a message opens reply, edit and reaction actions. Attachments have a download button. Under **Preferences → Composer**, you can choose whether sending jumps to the newest message.
+The composer supports Markdown headings, tables, lists, quotations, links and inline or fenced code. Use the ellipsis beside a message to reply or edit in the composer, react with an emoji, or delete your own message. Attachments have a highlighted card and a download button in both timeline styles. Under **Preferences → Composer**, choose whether sending jumps to the bottom and whether new messages always scroll a live chat. Historical views have compact controls in the room header for later messages and returning to live chat.
 
 The search palette in the running GTK client: [light appearance](docs/search-light.png) and [dark appearance](docs/search-dark.png).
 

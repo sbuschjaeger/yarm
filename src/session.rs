@@ -383,6 +383,10 @@ pub async fn resume(mut updates: Sender<Update>) {
     }
 }
 
+pub(super) fn workspace_secret(id: Uuid) -> Result<(PathBuf, String), Failure> {
+    Ok((directory().join(id.to_string()), load(id)?.key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -68,23 +68,36 @@ fn confirm(
         .title(format!("Send to {}", room_name(&room)))
         .build();
     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-    dialog.add_button("Send", gtk::ResponseType::Accept);
+    let send = dialog.add_button("Send", gtk::ResponseType::Accept);
+    send.add_css_class("suggested-action");
+    dialog.set_default_response(gtk::ResponseType::Accept);
     let body = dialog.content_area();
     body.set_spacing(12);
     body.set_margin_start(18);
     body.set_margin_end(18);
     body.set_margin_top(12);
     body.set_margin_bottom(16);
-    body.append(
+    let card = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    card.add_css_class("upload-card");
+    card.append(
+        &gtk::Image::builder()
+            .icon_name("document-send-symbolic")
+            .pixel_size(28)
+            .build(),
+    );
+    card.append(
         &gtk::Label::builder()
             .label(&names)
             .xalign(0.)
             .wrap(true)
+            .max_width_chars(40)
             .build(),
     );
+    body.append(&card);
     let caption = gtk::Entry::builder()
         .placeholder_text("Optional caption")
         .build();
+    caption.set_activates_default(true);
     body.append(&caption);
     let parent = window.clone();
     glib::spawn_future_local(async move {

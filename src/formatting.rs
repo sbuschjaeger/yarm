@@ -33,6 +33,75 @@ pub fn plain(text: &str) -> String {
     out.push_str(&glib::markup_escape_text(&text[last..]));
     out
 }
+fn table(node: NodeRef, out: &mut String) {
+    fn plain_text(n: NodeRef, s: &mut String) {
+        if let Some(text) = n.as_text() {
+            s.push_str(&text.borrow());
+        }
+        for c in n.children() {
+            plain_text(c, s);
+        }
+    }
+    let mut rows = Vec::new();
+    for section in node.children() {
+        let Some(el) = section.as_element() else {
+            continue;
+        };
+        if !matches!(el.name.local.as_ref(), "thead" | "tbody" | "tfoot") {
+            continue;
+        }
+        for row in section.children() {
+            let mut cells = Vec::new();
+            for cell in row.children() {
+                let Some(el) = cell.as_element() else {
+                    continue;
+                };
+                if !matches!(el.name.local.as_ref(), "td" | "th") {
+                    continue;
+                }
+                let mut text = String::new();
+                plain_text(cell.clone(), &mut text);
+                let mut markup = String::new();
+                for c in cell.children() {
+                    append(c, &mut markup, true);
+                }
+                cells.push((text.chars().count(), markup, el.name.local.as_ref() == "th"));
+            }
+            if !cells.is_empty() {
+                rows.push(cells);
+            }
+        }
+    }
+    let mut widths = Vec::new();
+    for row in &rows {
+        for (i, (n, _, _)) in row.iter().enumerate() {
+            if widths.len() == i {
+                widths.push(0);
+            }
+            widths[i] = widths[i].max((*n).min(48));
+        }
+    }
+    out.push_str("<tt>");
+    for row in rows {
+        let len = row.len();
+        for (i, (width, markup, heading)) in row.into_iter().enumerate() {
+            if heading {
+                out.push_str("<b>");
+            }
+            out.push_str(&markup);
+            if heading {
+                out.push_str("</b>");
+            }
+            if i + 1 < len {
+                out.push_str(&" ".repeat(widths[i].saturating_sub(width)));
+                out.push_str(" │ ");
+            }
+        }
+        out.push('\n');
+    }
+    out.push_str("</tt>");
+    out.push('\n');
+}
 fn append(node: NodeRef, output: &mut String, detect_links: bool) {
     if let Some(text) = node.as_text() {
         if detect_links {
@@ -46,6 +115,52 @@ fn append(node: NodeRef, output: &mut String, detect_links: bool) {
         return;
     };
     let tag = element.name.local.as_ref();
+    if tag == "table" {
+        table(node, output);
+        return;
+    }
+    if matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+        let size = match tag {
+            "h1" => "xx-large",
+            "h2" => "x-large",
+            "h3" => "large",
+            _ => "medium",
+        };
+        output.push_str(&format!("<span size=\"{size}\" weight=\"bold\">"));
+        for c in node.children() {
+            append(c, output, detect_links);
+        }
+        output.push_str("</span>\n");
+        return;
+    }
+    if tag == "blockquote" {
+        output.push_str("▏ ");
+    }
+    if tag == "hr" {
+        output.push_str("────────\n");
+        return;
+    }
+    if tag == "ol" || tag == "ul" {
+        let mut i = 0;
+        for child in node.children() {
+            if child
+                .as_element()
+                .is_some_and(|e| e.name.local.as_ref() == "li")
+            {
+                i += 1;
+                if tag == "ol" {
+                    output.push_str(&format!("{i}. "));
+                } else {
+                    output.push_str("• ");
+                }
+                for c in child.children() {
+                    append(c, output, detect_links);
+                }
+                output.push('\n');
+            }
+        }
+        return;
+    }
     if tag == "mx-reply" {
         return;
     }
@@ -121,6 +236,23 @@ mod tests {
         assert_eq!(
             super::markup("<code>https://example.org</code>"),
             "<tt>https://example.org</tt>"
+        );
+    }
+    #[test]
+    fn markdown_heading_and_table() {
+        use matrix_sdk::ruma::events::room::message::MessageType;
+        let msg =
+            crate::attention::message("# Plan\n\n| Task | Owner |\n| --- | --- |\n| Tests | Ada |");
+        let MessageType::Text(t) = msg.msgtype else {
+            panic!("expected text");
+        };
+        let rendered = super::markup(&t.formatted.unwrap().body);
+        assert!(rendered.contains("weight=\"bold\">Plan</span>"));
+        assert!(
+            rendered.contains("<b>Task</b>")
+                && rendered.contains(" │ ")
+                && rendered.contains("Tests")
+                && rendered.contains("Ada")
         );
     }
     #[test]

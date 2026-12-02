@@ -2612,6 +2612,7 @@ name = "matrix-native-dev"
 version = "0.1.0"
 dependencies = [
  "ashpd",
+ "chacha20poly1305",
  "emojis",
  "eyeball",
  "futures-channel",
@@ -2630,6 +2631,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "sourceview5",
  "tokio",
  "uuid",

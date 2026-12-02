@@ -109,6 +109,7 @@ pub(super) fn install(
         .build();
     bar.pack_end(&menu);
     let prefs = gtk::Button::with_label("Preferences…");
+    prefs.add_css_class("flat");
     prefs.set_action_name(Some("win.preferences"));
     prefs.connect_clicked(glib::clone!(
         #[weak]
@@ -116,21 +117,27 @@ pub(super) fn install(
         move |_| pop.popdown()
     ));
     tools.append(&prefs);
-    let add_menu = gtk::gio::Menu::new();
-    for (label, action) in [
-        ("Direct message…", "dm"),
-        ("Create private room…", "create"),
-        ("Open or join room…", "join"),
-        ("Invitations…", "invitations"),
+    for (label, action, icon) in [
+        ("Direct message…", "dm", "mail-message-new-symbolic"),
+        ("Create private room…", "create", "list-add-symbolic"),
+        ("Open or join room…", "join", "go-next-symbolic"),
+        ("Invitations…", "invitations", "mail-unread-symbolic"),
     ] {
-        add_menu.append(Some(label), Some(&format!("win.{action}")));
+        let b = gtk::Button::new();
+        b.add_css_class("flat");
+        b.set_action_name(Some(&format!("win.{action}")));
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        line.append(&gtk::Image::from_icon_name(icon));
+        line.append(&gtk::Label::new(Some(label)));
+        b.set_child(Some(&line));
+        tools.append(&b);
+        b.connect_clicked(glib::clone!(
+            #[weak]
+            pop,
+            move |_| pop.popdown()
+        ));
     }
-    let add = gtk::MenuButton::builder()
-        .icon_name("list-add-symbolic")
-        .tooltip_text("Start a conversation")
-        .menu_model(&add_menu)
-        .build();
-    bar.pack_end(&add);
+    tools.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     side.append(&bar);
     let invites = gtk::Button::builder()
         .action_name("win.invitations")
@@ -217,6 +224,23 @@ pub(super) fn install(
             let query = filter.text().to_lowercase();
             let mut labels = Vec::new();
             let mut mapped = Vec::new();
+            let mut grouped = std::collections::BTreeMap::<String, Vec<&Room>>::new();
+            for r in state.rooms.values().flatten() {
+                if unread.is_active()
+                    && !r.is_marked_unread()
+                    && r.num_unread_messages() == 0
+                    && r.num_unread_mentions() == 0
+                {
+                    continue;
+                }
+                if !query.is_empty()
+                    && !room_name(r).to_lowercase().contains(&query)
+                    && !r.room_id().as_str().contains(&query)
+                {
+                    continue;
+                }
+                grouped.entry(layout.placement(r).0).or_default().push(r);
+            }
             for (group, collapsed) in layout
                 .groups
                 .iter()
@@ -232,26 +256,21 @@ pub(super) fn install(
                 if collapsed {
                     continue;
                 }
-                let mut rooms: Vec<_> = state
-                    .rooms
-                    .values()
-                    .flatten()
-                    .filter(|room| {
-                        layout.placement(room).0 == group
-                            && (!unread.is_active()
-                                || room.is_marked_unread()
-                                || room.num_unread_messages() > 0)
-                            && (query.is_empty()
-                                || room_name(room).to_lowercase().contains(&query)
-                                || room.room_id().as_str().contains(&query))
-                    })
-                    .collect();
-                rooms.sort_by(|a, b| layout.compare(a, b));
+                let mut rooms = grouped.remove(group).unwrap_or_default();
+                if layout.sort == 2 {
+                    rooms.sort_by_cached_key(|r| {
+                        (room_name(r).to_lowercase(), r.room_id().to_owned())
+                    });
+                } else {
+                    rooms.sort_by(|a, b| layout.compare(a, b));
+                }
                 for room in rooms {
                     let count = room.num_unread_messages();
                     let mentions = room.num_unread_mentions();
                     let badge = if mentions > 0 {
                         format!(" · {count} unread · {mentions} mentions")
+                    } else if room.is_marked_unread() && count == 0 {
+                        " · unread".to_owned()
                     } else if count > 0 {
                         format!(" · {count} unread")
                     } else {
@@ -355,6 +374,11 @@ pub(super) fn install(
         line.set_margin_end(10);
         line.add_css_class("sidebar-line");
         let avatar = adw::Avatar::new(30, None, true);
+        compact
+            .bind_property("active", &avatar, "size")
+            .transform_to(|_, active: bool| Some(if active { 22i32 } else { 30i32 }))
+            .sync_create()
+            .build();
         line.append(&avatar);
         let label = gtk::Label::builder()
             .xalign(0.)
@@ -620,44 +644,31 @@ pub(super) fn install(
             }
         }
     ));
-    let assign = gtk::Button::with_label("Move selected room to group");
-    assign.set_widget_name("group-assign");
-    tools.append(&assign);
-    assign.connect_clicked(glib::clone!(
-        #[strong]
-        rows,
-        #[strong]
-        layout,
-        #[strong]
-        selection,
-        #[strong]
-        name,
-        #[strong]
-        save,
-        #[strong]
-        status,
-        move |_| {
-            let value = name.text().trim().to_owned();
-            if !value.is_empty() && !layout.borrow().groups.iter().any(|g| g.name == value) {
-                status.set_text("Create the group first");
-                return;
-            }
-            let room = match rows.borrow().get(selection.selected() as usize) {
-                Some(Row::Room(r)) => r.clone(),
-                _ => return,
-            };
-            layout.borrow_mut().place(&room, value, i64::MAX);
-            save();
-        }
-    ));
+    let move_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    move_row.append(
+        &gtk::Label::builder()
+            .label("Room order")
+            .hexpand(true)
+            .xalign(0.)
+            .build(),
+    );
+    tools.append(&move_row);
     for (label, after) in [("Move room up", false), ("Move room down", true)] {
-        let button = gtk::Button::with_label(label);
+        let button = gtk::Button::builder()
+            .icon_name(if after {
+                "go-down-symbolic"
+            } else {
+                "go-up-symbolic"
+            })
+            .tooltip_text(label)
+            .build();
+        button.add_css_class("flat");
         button.set_widget_name(if after {
             "room-move-down"
         } else {
             "room-move-up"
         });
-        tools.append(&button);
+        move_row.append(&button);
         button.connect_clicked(glib::clone!(
             #[strong]
             rows,
@@ -732,6 +743,30 @@ pub(super) fn install(
             ));
             widget.add_controller(source);
             let dest = gtk::DropTarget::new(String::static_type(), gtk::gdk::DragAction::MOVE);
+            dest.connect_motion(glib::clone!(
+                #[weak]
+                widget,
+                #[upgrade_or]
+                gtk::gdk::DragAction::empty(),
+                move |_, _, y| {
+                    widget.remove_css_class("drop-before");
+                    widget.remove_css_class("drop-after");
+                    widget.add_css_class(if y < f64::from(widget.height()) / 2. {
+                        "drop-before"
+                    } else {
+                        "drop-after"
+                    });
+                    gtk::gdk::DragAction::MOVE
+                }
+            ));
+            dest.connect_leave(glib::clone!(
+                #[weak]
+                widget,
+                move |_| {
+                    widget.remove_css_class("drop-before");
+                    widget.remove_css_class("drop-after");
+                }
+            ));
             dest.connect_drop(glib::clone!(
                 #[strong]
                 state,

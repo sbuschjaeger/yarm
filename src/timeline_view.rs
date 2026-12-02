@@ -15,6 +15,16 @@ struct Row {
     item: Arc<TimelineItem>,
     room: Room,
 }
+#[cfg(test)]
+pub(super) fn mentions_user(object: &glib::BoxedAnyObject, id: &str) -> bool {
+    object
+        .borrow::<Row>()
+        .item
+        .as_event()
+        .and_then(|e| e.content().as_message())
+        .and_then(|m| m.mentions())
+        .is_some_and(|m| m.user_ids.iter().any(|u| u.as_str() == id))
+}
 pub(super) fn decode(data: Vec<u8>, edge: u32) -> Result<image::RgbaImage, Failure> {
     if data.len() > 32 * 1024 * 1024 {
         return Err("Image exceeds size limit".into());
@@ -102,7 +112,7 @@ pub fn new(
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
             line.set_margin_start(18);
             line.set_margin_end(18);
-            line.set_margin_top(8);
+            line.set_margin_top(0);
             line.set_margin_bottom(8);
             let avatar = adw::Avatar::new(36, None, true);
             avatar.set_valign(gtk::Align::Start);
@@ -193,12 +203,27 @@ pub fn new(
         }
     ));
     let downloads = Arc::new(Semaphore::new(3));
+    let previews = std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::<(
+        String,
+        gdk::MemoryTexture,
+    )>::new()));
+    model.connect_items_changed(glib::clone!(
+        #[strong]
+        previews,
+        move |m, _, _, _| {
+            if m.n_items() == 0 {
+                previews.borrow_mut().clear();
+            }
+        }
+    ));
+
     factory.connect_bind(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
         let object = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
         let row = object.borrow::<Row>();
         let event = row.item.as_event().unwrap();
         let outer = item.child().unwrap();
+        outer.set_widget_name(event.event_id().map_or("local-message", |id| id.as_str()));
         let day = outer.first_child().and_downcast::<gtk::Label>().unwrap();
         day.set_visible(row.day.is_some());
         day.set_text(row.day.as_deref().unwrap_or(""));
@@ -210,8 +235,13 @@ pub fn new(
         );
         avatar.set_visible(message && !row.continuation);
         line.set_margin_start(if row.continuation { 66 } else { 18 });
-        line.set_margin_top(if message && !row.continuation { 9 } else { 1 });
-        line.set_margin_bottom(if message { 3 } else { 1 });
+        line.add_css_class("message-line");
+        if message && !row.continuation {
+            line.add_css_class("new-sender");
+        } else {
+            line.remove_css_class("new-sender");
+        }
+        line.set_margin_bottom(0);
         if message {
             line.remove_css_class("dim-label");
         } else {
@@ -238,6 +268,7 @@ pub fn new(
         for (class, enabled) in [
             ("message-bubble", message),
             ("outgoing", message && event.is_own()),
+            ("attachment-card", attach.is_some()),
         ] {
             if enabled {
                 widget.add_css_class(class);
@@ -283,6 +314,20 @@ pub fn new(
                 }
                 _ => None,
             });
+        let cache_key = serde_json::to_string(&(&original, &thumb)).ok();
+        if let Some(texture) = cache_key.as_ref().and_then(|key| {
+            previews
+                .borrow()
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, t)| t.clone())
+        }) {
+            picture.set_size_request(texture.width(), texture.height());
+            picture.set_paintable(Some(&texture));
+            picture.set_visible(true);
+            return;
+        }
+        let previews = previews.clone();
         let client = row.room.client();
         let task_runtime = runtime.clone();
         let downloads = downloads.clone();
@@ -335,7 +380,13 @@ pub fn new(
                 }
                 if let Ok(Ok(pixels)) = result {
                     picture.set_size_request(pixels.width() as i32, pixels.height() as i32);
-                    picture.set_paintable(Some(&texture(pixels)));
+                    let texture = texture(pixels);
+                    if let Some(key) = cache_key {
+                        let mut previews = previews.borrow_mut();
+                        previews.push_front((key, texture.clone()));
+                        previews.truncate(16);
+                    }
+                    picture.set_paintable(Some(&texture));
                     picture.set_visible(true);
                 }
             }

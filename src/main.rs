@@ -778,7 +778,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     decoration.connect_gtk_decoration_layout_notify(sync_decoration);
     titlebar.pack_start(&find);
     window.set_titlebar(Some(&titlebar));
-    appearance::install(&window, &appearance);
+    let compact = appearance::install(&window, &appearance);
     chats.install_shortcuts(&window);
     let show_thread = gtk::gio::SimpleAction::new("open-thread", Some(glib::VariantTy::STRING));
     show_thread.connect_activate(glib::clone!(
@@ -887,6 +887,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     );
     let sidebar = sidebar::install(
         &pane,
+        &compact,
         state.clone(),
         open.clone(),
         runtime.clone(),

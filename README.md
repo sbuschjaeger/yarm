@@ -6,6 +6,8 @@ The sidebar shows rooms from every active account together. Each room names its 
 
 Under **Preferences → Appearance**, choose System, Light or Dark, change the font family and point size, or select **Use system font** to follow GNOME again. **Ctrl++** and **Ctrl+−** change size by one point. **Ctrl+=** and the numeric keypad also work.
 
+In **Preferences → Appearance**, turn off **Show message bubbles** for a plain timeline, or enable **Compact mode** for tighter spacing and single-line room entries. Hover over a room to see its account. The two options work independently and are saved between sessions.
+
 For LanguageTool Premium, open **Preferences → Composer → Grammar**, enable grammar checking, select **Use LanguageTool Premium**, enter your LanguageTool email and API key, then allow external draft checking. **Save to keyring** makes the credentials available after restart. **Forget credentials** removes them. Premium always uses LanguageTool’s official HTTPS endpoint. [LanguageTool API](https://languagetool.org/http-api/)
 
 Drop a room on the upper or lower half of another room to place it before or after that room. The sidebar menu also offers **Move room up** and **Move room down**. Moving a room this way selects manual ordering.

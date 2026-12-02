@@ -1,7 +1,50 @@
 use gtk::{glib, pango, prelude::*};
 use std::{cell::Cell, rc::Rc};
 
-pub fn install(window: &gtk::ApplicationWindow, host: &gtk::Box) {
+fn layout_switch(
+    window: &gtk::ApplicationWindow,
+    group: &adw::PreferencesGroup,
+    key: &str,
+    title: &str,
+    default: bool,
+    class: &'static str,
+    class_when: bool,
+) -> adw::SwitchRow {
+    let path = glib::user_config_dir().join("matrix-native-dev").join(key);
+    let enabled = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default);
+    let row = adw::SwitchRow::builder()
+        .title(title)
+        .active(enabled)
+        .build();
+    row.set_widget_name(key);
+    let apply = move |window: &gtk::ApplicationWindow, active| {
+        if active == class_when {
+            window.add_css_class(class);
+        } else {
+            window.remove_css_class(class);
+        }
+    };
+    apply(window, enabled);
+    row.connect_active_notify(glib::clone!(
+        #[weak]
+        window,
+        move |row| {
+            apply(&window, row.is_active());
+            if let Err(e) = std::fs::create_dir_all(path.parent().unwrap())
+                .and_then(|_| std::fs::write(&path, row.is_active().to_string()))
+            {
+                glib::g_warning!("matrix-native", "Could not save layout preference: {e}");
+            }
+        }
+    ));
+    adw::prelude::PreferencesGroupExt::add(group, &row);
+    row
+}
+
+pub fn install(window: &gtk::ApplicationWindow, host: &gtk::Box) -> adw::SwitchRow {
     let settings = gtk::Settings::for_display(&gtk::prelude::WidgetExt::display(window));
     let current = || {
         pango::FontDescription::from_string(
@@ -17,6 +60,28 @@ pub fn install(window: &gtk::ApplicationWindow, host: &gtk::Box) {
         }
     }
     let group = adw::PreferencesGroup::builder().title("Appearance").build();
+    layout_switch(
+        window,
+        &group,
+        "show-bubbles",
+        "Show message bubbles",
+        true,
+        "classic-messages",
+        false,
+    );
+    let compact = layout_switch(
+        window,
+        &group,
+        "compact-mode",
+        "Compact mode",
+        false,
+        "compact",
+        true,
+    );
+    adw::prelude::ActionRowExt::set_subtitle(
+        &compact,
+        "Hide account labels in the room list and tighten spacing",
+    );
     let style = adw::StyleManager::default();
     let theme_file = glib::user_config_dir().join("matrix-native-dev/color-scheme");
     let scheme = gtk::DropDown::from_strings(&["System", "Light", "Dark"]);
@@ -161,4 +226,5 @@ pub fn install(window: &gtk::ApplicationWindow, host: &gtk::Box) {
         app.set_accels_for_action(&format!("app.{name}"), keys);
         app.add_action(&action);
     }
+    compact
 }

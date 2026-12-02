@@ -78,6 +78,7 @@ pub(super) struct Sidebar {
 }
 pub(super) fn install(
     pane: &adw::OverlaySplitView,
+    compact: &adw::SwitchRow,
     state: Rc<RefCell<State>>,
     open: Open,
     runtime: Arc<Runtime>,
@@ -318,13 +319,13 @@ pub(super) fn install(
             refresh();
         }
     ));
-    factory.connect_setup(|_, obj| {
+    let compact = compact.clone();
+    factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 9);
         line.set_margin_start(10);
         line.set_margin_end(10);
-        line.set_margin_top(4);
-        line.set_margin_bottom(4);
+        line.add_css_class("sidebar-line");
         let avatar = adw::Avatar::new(30, None, true);
         line.append(&avatar);
         let label = gtk::Label::builder()
@@ -332,7 +333,25 @@ pub(super) fn install(
             .hexpand(true)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
-        line.append(&label);
+        let titles = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        titles.set_valign(gtk::Align::Center);
+        titles.append(&label);
+        let account = gtk::Label::builder()
+            .xalign(0.)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        account.set_widget_name("room-account-label");
+        account.add_css_class("caption");
+        account.add_css_class("dim-label");
+        let account_line = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        account_line.append(&account);
+        compact
+            .bind_property("active", &account, "visible")
+            .invert_boolean()
+            .sync_create()
+            .build();
+        titles.append(&account_line);
+        line.append(&titles);
         let badge = gtk::Label::new(None);
         badge.add_css_class("unread-count");
         badge.set_valign(gtk::Align::Center);
@@ -356,8 +375,11 @@ pub(super) fn install(
             let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
             let line = item.child().unwrap();
             let avatar = line.first_child().and_downcast::<adw::Avatar>().unwrap();
-            let label = avatar.next_sibling().and_downcast::<gtk::Label>().unwrap();
-            let badge = label.next_sibling().and_downcast::<gtk::Label>().unwrap();
+            let titles = avatar.next_sibling().unwrap();
+            let label = titles.first_child().and_downcast::<gtk::Label>().unwrap();
+            let account_line = titles.last_child().unwrap();
+            account_line.set_visible(false);
+            let badge = titles.next_sibling().and_downcast::<gtk::Label>().unwrap();
             badge.set_visible(false);
             let edit = line.last_child().and_downcast::<gtk::MenuButton>().unwrap();
             let caption = item
@@ -388,12 +410,19 @@ pub(super) fn install(
                     let unread = count > 0 || mentions > 0 || room.is_marked_unread();
                     let owner = room.client().user_id().unwrap().to_string();
                     label.set_markup(&format!(
-                        "<span weight=\"{}\">{}</span>\n<span size=\"small\" alpha=\"80%\">{}{}</span>",
+                        "<span weight=\"{}\">{}</span>",
                         if unread { "bold" } else { "medium" },
                         glib::markup_escape_text(&name),
-                        glib::markup_escape_text(&owner),
+                    ));
+                    let account = account_line
+                        .first_child()
+                        .and_downcast::<gtk::Label>()
+                        .unwrap();
+                    account.set_text(&format!(
+                        "{owner}{}",
                         if offline { " · Offline" } else { "" }
                     ));
+                    account_line.set_visible(true);
                     if unread {
                         let amount = if mentions > 0 { mentions } else { count };
                         let value = match amount {

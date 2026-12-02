@@ -466,6 +466,20 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         .unwrap()
         .emit_clicked();
     assert_ne!(row_for("@probe:localhost").unwrap(), before);
+    let room_line = get("room-item");
+    let account = widget(&room_line, "room-account-label").unwrap();
+    let bubbles = get("show-bubbles").downcast::<adw::SwitchRow>().unwrap();
+    let compact = get("compact-mode").downcast::<adw::SwitchRow>().unwrap();
+    for dense in [true, false] {
+        compact.set_active(dense);
+        assert_eq!(account.is_visible(), !dense);
+        assert!(room_line.tooltip_text().unwrap().contains("@"));
+        for shown in [false, true] {
+            bubbles.set_active(shown);
+            assert_eq!(win.has_css_class("classic-messages"), !shown);
+            assert_eq!(win.has_css_class("compact"), dense);
+        }
+    }
     let scheme = get("color-scheme").downcast::<gtk::DropDown>().unwrap();
     scheme.set_selected(2);
     assert!(adw::StyleManager::default().is_dark());
@@ -886,6 +900,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         let status = gtk::Label::new(None);
         sidebar::install(
             &restored,
+            &adw::SwitchRow::new(),
             state.clone(),
             open.clone(),
             runtime.clone(),

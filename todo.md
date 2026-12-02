@@ -26,6 +26,8 @@
 - [x] Align the empty composer hint with the text and hide it while typing. Add a persisted scroll-after-send preference.
 - [x] Provide a disposable interactive demo with seeded accounts, rooms and messages.
 
+- [x] Add independent, persisted Appearance switches for classic messages and compact room and chat layouts. Keep account identity available in each room tooltip.
+
 ## Remaining verification
 
 - [ ] Verify a paid LanguageTool response with a valid Premium API account. The request-contract and credential-storage tests use synthetic credentials.

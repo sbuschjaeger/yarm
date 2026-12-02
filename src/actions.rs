@@ -18,6 +18,59 @@ pub(super) async fn retry(
     Ok(())
 }
 
+pub fn attachment(
+    event: &EventTimelineItem,
+) -> Option<(matrix_sdk::ruma::events::room::MediaSource, bool)> {
+    use matrix_sdk::ruma::events::room::message::MessageType;
+    match event.content().as_message()?.msgtype() {
+        MessageType::Image(i) => Some((i.source.clone(), true)),
+        MessageType::File(f) => Some((
+            f.source.clone(),
+            f.info
+                .as_ref()
+                .and_then(|i| i.mimetype.as_deref())
+                .is_some_and(|s| s.starts_with("image/")),
+        )),
+        MessageType::Audio(a) => Some((a.source.clone(), false)),
+        MessageType::Video(v) => Some((v.source.clone(), false)),
+        _ => None,
+    }
+}
+pub async fn save_file(
+    room: matrix_sdk::Room,
+    src: matrix_sdk::ruma::events::room::MediaSource,
+    name: String,
+    window: &gtk::Window,
+    runtime: Arc<Runtime>,
+) -> Result<(), crate::backend::Failure> {
+    let filename = std::path::Path::new(&name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("attachment");
+    let dialog = gtk::FileDialog::builder().initial_name(filename).build();
+    let file = match dialog.save_future(Some(window)).await {
+        Ok(file) => file,
+        Err(e) if e.matches(gtk::DialogError::Dismissed) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let bytes = runtime
+        .spawn(async move {
+            use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
+            crate::media::download(
+                &room.client(),
+                &MediaRequestParameters {
+                    source: src,
+                    format: MediaFormat::File,
+                },
+            )
+            .await
+        })
+        .await??;
+    file.replace_contents_future(bytes, None, false, gtk::gio::FileCreateFlags::NONE)
+        .await
+        .map_err(|(_, e)| e)?;
+    Ok(())
+}
 pub fn sender_name(event: &EventTimelineItem) -> &str {
     if let matrix_sdk_ui::timeline::TimelineDetails::Ready(profile) = event.sender_profile()
         && !profile.display_name_ambiguous
@@ -111,6 +164,20 @@ pub fn render(event: &EventTimelineItem, continuation: bool) -> String {
         Some(EventSendState::Sent { .. }) => " · sent",
         _ => "",
     };
+    let body = if let Some(reply) = event.content().in_reply_to() {
+        let context = match reply.event {
+            matrix_sdk_ui::timeline::TimelineDetails::Ready(parent) => {
+                format!("Reply to {}", parent.sender)
+            }
+            _ => "Reply".to_owned(),
+        };
+        format!(
+            "<small>↳ {}</small>\n{body}",
+            glib::markup_escape_text(&context)
+        )
+    } else {
+        body
+    };
     if continuation {
         return format!(
             "{body}{} <small>{edited}{delivery}</small>",
@@ -182,18 +249,7 @@ pub(super) fn install(
             for (label, id) in [("Reply", 1), ("React", 2), ("Thread", 3)] {
                 dialog.add_button(label, gtk::ResponseType::Other(id));
             }
-            let attachment = event
-                .content()
-                .as_message()
-                .and_then(|m| match m.msgtype() {
-                    matrix_sdk::ruma::events::room::message::MessageType::Image(i) => {
-                        Some((i.source.clone(), true))
-                    }
-                    matrix_sdk::ruma::events::room::message::MessageType::File(f) => {
-                        Some((f.source.clone(), false))
-                    }
-                    _ => None,
-                });
+            let attachment = attachment(&event);
             if let Some((_, image)) = &attachment {
                 if *image {
                     dialog.add_button("Open image", gtk::ResponseType::Other(8));
@@ -247,29 +303,8 @@ pub(super) fn install(
                             return;
                         }
                         if action == 9 {
-                            if let Ok(file) =
-                                gtk::FileDialog::new().save_future(Some(&window)).await
-                                && let Some(path) = file.path()
-                            {
-                                let task = runtime.spawn(async move {
-                                    use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
-                                    let bytes = crate::media::download(
-                                        &room.client(),
-                                        &MediaRequestParameters {
-                                            source: src,
-                                            format: MediaFormat::File,
-                                        },
-                                    )
-                                    .await?;
-                                    tokio::fs::write(path, bytes).await?;
-                                    Ok::<_, crate::backend::Failure>(())
-                                });
-                                match task.await {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(e)) => status.set_text(&e.to_string()),
-                                    Err(e) => status.set_text(&e.to_string()),
-                                }
-                            }
+                            let name=event.content().as_message().map(|m|m.body()).unwrap_or("attachment").to_owned();
+                            if let Err(e)=save_file(room,src,name,window.upcast_ref(),runtime).await {status.set_text(&e.to_string());}
                             return;
                         }
                     }
@@ -285,7 +320,7 @@ pub(super) fn install(
                                         remote.ok_or("Wait until the message has been sent")?;
                                     timeline
                                         .send_reply(
-                                            RoomMessageEventContentWithoutRelation::text_plain(
+                                            RoomMessageEventContentWithoutRelation::text_markdown(
                                                 input,
                                             ),
                                             remote,
@@ -300,7 +335,7 @@ pub(super) fn install(
                                         .edit(
                                             &id,
                                             EditedContent::RoomMessage(
-                                                RoomMessageEventContentWithoutRelation::text_plain(
+                                                RoomMessageEventContentWithoutRelation::text_markdown(
                                                     input,
                                                 ),
                                             ),

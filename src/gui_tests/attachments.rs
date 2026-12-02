@@ -36,6 +36,38 @@ pub(super) fn exercise(
         confirm(response)?;
     }
     wait(|| status.text() == "Attachment sent")?;
+    let jpg = dir.join("preview-check.jpg");
+    image::RgbImage::from_pixel(48, 32, image::Rgb([90, 140, 200])).save(&jpg)?;
+    let files = gdk::FileList::from_array(&[gio::File::for_path(jpg)]);
+    assert!(drop.emit_by_name::<bool>("drop", &[&glib::BoxedValue(files.to_value()), &0., &0.]));
+    confirm(gtk::ResponseType::Accept)?;
+    fn preview(w: &gtk::Widget) -> bool {
+        if let Some(pic) = w.downcast_ref::<gtk::Picture>()
+            && pic.tooltip_text().as_deref() == Some("preview-check.jpg")
+            && pic.paintable().is_some()
+            && pic.is_mapped()
+        {
+            return true;
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            if preview(&c) {
+                return true;
+            }
+            child = c.next_sibling();
+        }
+        false
+    }
+    let timeline = widget(win.upcast_ref(), "timeline")
+        .and_downcast::<gtk::ListView>()
+        .ok_or("Missing timeline")?;
+    let model = timeline.model().unwrap();
+    wait(|| {
+        if let Some(last) = model.n_items().checked_sub(1) {
+            timeline.scroll_to(last, gtk::ListScrollFlags::NONE, None);
+        }
+        preview(win.upcast_ref())
+    })?;
     if env::var_os("MATRIX_TEST_PRIVATE_CLIPBOARD").is_some() {
         let tex = crate::timeline_view::texture(image::RgbaImage::new(4, 4));
         editor.clipboard().set_texture(&tex);

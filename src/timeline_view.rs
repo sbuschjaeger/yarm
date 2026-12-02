@@ -49,49 +49,124 @@ pub fn new(
 ) -> (gtk::ListView, gio::ListStore) {
     let model = gio::ListStore::new::<glib::BoxedAnyObject>();
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, obj| {
-        let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
-        let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        row.append(
-            &gtk::Label::builder()
-                .max_width_chars(62)
-                .wrap_mode(gtk::pango::WrapMode::WordChar)
-                .wrap(true)
-                .xalign(0.)
-                .selectable(true)
-                .build(),
-        );
-        row.append(
-            &gtk::Picture::builder()
-                .content_fit(gtk::ContentFit::Contain)
-                .halign(gtk::Align::Start)
-                .build(),
-        );
-        let replies = gtk::Button::builder().halign(gtk::Align::Start).build();
-        replies.add_css_class("flat");
-        replies.add_css_class("accent");
-        row.append(&replies);
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        line.set_margin_start(18);
-        line.set_margin_end(18);
-        line.set_margin_top(8);
-        line.set_margin_bottom(8);
-        let avatar = adw::Avatar::new(36, None, true);
-        avatar.set_valign(gtk::Align::Start);
-        line.append(&avatar);
-        row.set_halign(gtk::Align::Start);
-        row.set_spacing(6);
-        line.append(&row);
-        let outer = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        let day = gtk::Label::new(None);
-        day.add_css_class("caption-heading");
-        day.add_css_class("dim-label");
-        day.set_margin_top(10);
-        day.set_margin_bottom(6);
-        outer.append(&day);
-        outer.append(&line);
-        item.set_child(Some(&outer));
-    });
+    factory.connect_setup(glib::clone!(
+        #[strong]
+        runtime,
+        move |_, obj| {
+            let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
+            let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            row.append(
+                &gtk::Label::builder()
+                    .hexpand(true)
+                    .wrap_mode(gtk::pango::WrapMode::WordChar)
+                    .wrap(true)
+                    .xalign(0.)
+                    .selectable(true)
+                    .build(),
+            );
+            row.append(
+                &gtk::Picture::builder()
+                    .content_fit(gtk::ContentFit::Contain)
+                    .halign(gtk::Align::Start)
+                    .build(),
+            );
+            let replies = gtk::Button::builder().halign(gtk::Align::Start).build();
+            replies.add_css_class("flat");
+            replies.add_css_class("accent");
+            row.append(&replies);
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            line.set_margin_start(18);
+            line.set_margin_end(18);
+            line.set_margin_top(8);
+            line.set_margin_bottom(8);
+            let avatar = adw::Avatar::new(36, None, true);
+            avatar.set_valign(gtk::Align::Start);
+            line.append(&avatar);
+            row.set_hexpand(true);
+            row.set_spacing(6);
+            line.append(&row);
+            let tools = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            tools.set_valign(gtk::Align::Start);
+            let save = gtk::Button::builder()
+                .icon_name("folder-download-symbolic")
+                .tooltip_text("Download attachment")
+                .build();
+            save.add_css_class("flat");
+            save.connect_clicked(glib::clone!(
+                #[weak]
+                item,
+                #[strong]
+                runtime,
+                move |button| {
+                    let Some(object) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
+                        return;
+                    };
+                    let row = object.borrow::<Row>();
+                    let Some(event) = row.item.as_event() else {
+                        return;
+                    };
+                    let Some((src, _)) = actions::attachment(event) else {
+                        return;
+                    };
+                    let name = event
+                        .content()
+                        .as_message()
+                        .map(|m| m.body())
+                        .unwrap_or("attachment")
+                        .to_owned();
+                    let Some(window) = button.root().and_downcast::<gtk::Window>() else {
+                        return;
+                    };
+                    let toast = button
+                        .ancestor(adw::ToastOverlay::static_type())
+                        .and_downcast::<adw::ToastOverlay>();
+                    let room = row.room.clone();
+                    glib::spawn_future_local(glib::clone!(
+                        #[strong]
+                        runtime,
+                        async move {
+                            if let Err(e) =
+                                actions::save_file(room, src, name, &window, runtime).await
+                                && let Some(toast) = toast
+                            {
+                                toast.add_toast(adw::Toast::new(&e.to_string()));
+                            }
+                        }
+                    ));
+                }
+            ));
+            tools.append(&save);
+            let more = gtk::Button::builder()
+                .icon_name("view-more-symbolic")
+                .tooltip_text("Message actions · Reply, react or edit")
+                .build();
+            more.add_css_class("flat");
+            more.connect_clicked(glib::clone!(
+                #[weak]
+                item,
+                move |button| {
+                    if let Some(list) = button
+                        .ancestor(gtk::ListView::static_type())
+                        .and_downcast::<gtk::ListView>()
+                    {
+                        list.emit_by_name::<()>("activate", &[&item.position()]);
+                    }
+                }
+            ));
+            more.set_visible(show_threads);
+            tools.append(&more);
+            line.append(&tools);
+            let outer = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            let day = gtk::Label::new(None);
+            day.add_css_class("caption-heading");
+            day.add_css_class("dim-label");
+            day.set_margin_top(10);
+            day.set_margin_bottom(6);
+            outer.append(&day);
+            outer.append(&line);
+            item.set_child(Some(&outer));
+        }
+    ));
     let downloads = Arc::new(Semaphore::new(3));
     factory.connect_bind(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
@@ -130,7 +205,11 @@ pub fn new(
                 i.item().and_downcast::<glib::BoxedAnyObject>() == expected.upgrade()
             })
         });
-        let widget = line.last_child().unwrap();
+        let tools = line.last_child().unwrap();
+        let attach = actions::attachment(event);
+        tools.first_child().unwrap().set_visible(attach.is_some());
+        tools.set_visible(message && (show_threads || attach.is_some()));
+        let widget = tools.prev_sibling().unwrap();
         for (class, enabled) in [
             ("message-bubble", message),
             ("outgoing", message && event.is_own()),
@@ -162,21 +241,19 @@ pub fn new(
             .unwrap();
         picture.set_paintable(gdk::Paintable::NONE);
         picture.set_visible(false);
-        let Some(MessageType::Image(img)) = event.content().as_message().map(|m| m.msgtype())
-        else {
+        let Some((original, true)) = attach else {
             return;
         };
-        let info = img.info.as_ref();
-        let src = info
-            .and_then(|i| i.thumbnail_source.clone())
-            .unwrap_or_else(|| img.source.clone());
-        if matches!(&src, MediaSource::Encrypted(_))
-            && info
-                .and_then(|i| i.size)
-                .is_none_or(|s| u64::from(s) > 32 * 1024 * 1024)
-        {
-            return;
-        }
+        picture.set_tooltip_text(event.content().as_message().map(|m| m.body()));
+        let thumb = event
+            .content()
+            .as_message()
+            .and_then(|m| match m.msgtype() {
+                MessageType::Image(img) => {
+                    img.info.as_ref().and_then(|i| i.thumbnail_source.clone())
+                }
+                _ => None,
+            });
         let client = row.room.client();
         let task_runtime = runtime.clone();
         let downloads = downloads.clone();
@@ -196,13 +273,30 @@ pub fn new(
                 }
                 let task = task_runtime.spawn(async move {
                     let request = MediaRequestParameters {
-                        source: src,
-                        format: MediaFormat::Thumbnail(MediaThumbnailSettings::new(
-                            256u32.into(),
-                            256u32.into(),
-                        )),
+                        format: if thumb.is_some() {
+                            MediaFormat::File
+                        } else {
+                            MediaFormat::Thumbnail(MediaThumbnailSettings::new(
+                                256u32.into(),
+                                256u32.into(),
+                            ))
+                        },
+                        source: thumb.unwrap_or_else(|| original.clone()),
                     };
-                    let bytes = crate::media::download(&client, &request).await?;
+                    let preview = crate::media::download(&client, &request).await;
+                    let bytes = match preview {
+                        Ok(bytes) => bytes,
+                        Err(_) => {
+                            crate::media::download(
+                                &client,
+                                &MediaRequestParameters {
+                                    source: original,
+                                    format: MediaFormat::File,
+                                },
+                            )
+                            .await?
+                        }
+                    };
                     tokio::task::spawn_blocking(move || decode(bytes, 256)).await?
                 });
                 let result = task.await;
@@ -211,6 +305,7 @@ pub fn new(
                     return;
                 }
                 if let Ok(Ok(pixels)) = result {
+                    picture.set_size_request(pixels.width() as i32, pixels.height() as i32);
                     picture.set_paintable(Some(&texture(pixels)));
                     picture.set_visible(true);
                 }

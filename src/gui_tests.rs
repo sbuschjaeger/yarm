@@ -448,6 +448,30 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
     rooms.emit_by_name::<()>("activate", &[&0u32]);
     assert_eq!(row_for("@probe:localhost"), Some(1));
 
+    selection.set_selected(row_for("@peer:localhost").unwrap());
+    group_name.set_text("Research");
+    get("group-assign")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    let before = row_for("@probe:localhost").unwrap();
+    selection.set_selected(before);
+    let direction = if before == 1 {
+        "room-move-down"
+    } else {
+        "room-move-up"
+    };
+    get(direction)
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    assert_ne!(row_for("@probe:localhost").unwrap(), before);
+    let scheme = get("color-scheme").downcast::<gtk::DropDown>().unwrap();
+    scheme.set_selected(2);
+    assert!(adw::StyleManager::default().is_dark());
+    scheme.set_selected(1);
+    assert!(!adw::StyleManager::default().is_dark());
+    scheme.set_selected(0);
     let start = Instant::now();
     gtk::prelude::WidgetExt::activate_action(&win, "win.search", None)?;
     let entry = get("search-query").downcast::<gtk::Entry>().unwrap();
@@ -624,7 +648,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
                 .unwrap_or("unknown")
         );
     }
-    buffer.set_text("Native send smoke test");
+    buffer.set_text("Native **send** smoke test");
     get("send-message")
         .downcast::<gtk::Button>()
         .unwrap()
@@ -659,7 +683,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
                         .any(|e| {
                             e.content()
                                 .as_message()
-                                .is_some_and(|m| m.body() == "Native send smoke test")
+                                .is_some_and(|m| m.body() == "Native **send** smoke test" && matches!(m.msgtype(), matrix_sdk::ruma::events::room::message::MessageType::Text(t) if t.formatted.as_ref().is_some_and(|f| f.body.contains("<strong>send</strong>"))))
                         })
                     {
                         let thread_id =

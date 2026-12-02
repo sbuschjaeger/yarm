@@ -4,9 +4,13 @@ Build and launch with `cargo run --locked`. Choose **Add account** on the welcom
 
 The sidebar shows rooms from every active account together. Each room names its account, and a dimmed row indicates an offline server. Opening a room adds a tab. **Ctrl+Page Up** and **Ctrl+Page Down** switch tabs. **Ctrl+W** closes the current tab. On narrow windows, **Show rooms** opens the sidebar over the conversation. Drag rooms between groups and use the pencil beside a group to rename it. Select a room to read and send messages. Scrolling to the top loads older history. Use **Ctrl+K** for room and local message search. Activate a message to reply, edit, react or open its thread alongside the conversation. Each thread has its own reply field. Desktop settings control background sync and notification previews. LanguageTool is opt-in under **Grammar**. Its default endpoint is a user-managed service at `http://127.0.0.1:8081/v2/check`.
 
-Under **Preferences → Appearance**, choose a font family and point size, or select **Use system font** to follow GNOME again. **Ctrl++** and **Ctrl+−** change size by one point. **Ctrl+=** and the numeric keypad also work.
+Under **Preferences → Appearance**, choose System, Light or Dark, change the font family and point size, or select **Use system font** to follow GNOME again. **Ctrl++** and **Ctrl+−** change size by one point. **Ctrl+=** and the numeric keypad also work.
 
 For LanguageTool Premium, open **Preferences → Composer → Grammar**, enable grammar checking, select **Use LanguageTool Premium**, enter your LanguageTool email and API key, then allow external draft checking. **Save to keyring** makes the credentials available after restart. **Forget credentials** removes them. Premium always uses LanguageTool’s official HTTPS endpoint. [LanguageTool API](https://languagetool.org/http-api/)
+
+Drop a room on the upper or lower half of another room to place it before or after that room. The sidebar menu also offers **Move room up** and **Move room down**. Moving a room this way selects manual ordering.
+
+The composer supports Markdown, including **bold**, *italic* and inline code. The ellipsis beside a message opens reply, edit and reaction actions. Attachments have a download button. Under **Preferences → Composer**, you can choose whether sending jumps to the newest message.
 
 The search palette in the running GTK client: [light appearance](docs/search-light.png) and [dark appearance](docs/search-dark.png).
 
@@ -15,6 +19,8 @@ The search palette in the running GTK client: [light appearance](docs/search-lig
 Stable Rust, Cargo, a C/C++ toolchain, pkg-config, GTK 4.12 or newer, libadwaita 1.4 or newer, GtkSourceView 5 and libspelling development files. Install a spelling dictionary for each desired language. Remembered sessions need a running Secret Service and `secret-tool`. Browser-based OAuth registration uses `MATRIX_NATIVE_CLIENT_URI` for the deployment's public client homepage. The development application ID is `org.example.MatrixNativeDev`.
 
 ## Build and verification
+
+For an interactive demo, run `./tests/run-demo.sh` from a graphical session. Use **Add account** with the loopback homeserver and temporary credentials printed in the terminal. The two users share **Design room**, with seeded messages, an image and a reaction. Quit the app to discard the demo.
 
 - `make test` runs formatting, all-target compilation, Clippy and unit tests.
 - `tests/run-local.sh` requires a display, uv, dbus-run-session and gnome-keyring-daemon. It creates disposable loopback Synapse accounts and a private keyring.

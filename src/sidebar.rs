@@ -20,6 +20,39 @@ struct Layout {
     unread_only: bool,
 }
 impl Layout {
+    fn compare(&self, a: &Room, b: &Room) -> std::cmp::Ordering {
+        match self.sort {
+            1 => b.recency_stamp().cmp(&a.recency_stamp()),
+            2 => room_name(a)
+                .to_lowercase()
+                .cmp(&room_name(b).to_lowercase()),
+            3 => b.num_unread_messages().cmp(&a.num_unread_messages()),
+            _ => self.placement(a).1.cmp(&self.placement(b).1),
+        }
+        .then_with(|| a.room_id().cmp(b.room_id()))
+    }
+    fn move_relative(&mut self, state: &State, room: &Room, target: &Room, after: bool) {
+        let group = self.placement(target).0;
+        let same = |a: &Room, b: &Room| {
+            a.room_id() == b.room_id() && a.client().user_id() == b.client().user_id()
+        };
+        if same(room, target) {
+            return;
+        }
+        let mut order: Vec<_> = state
+            .rooms
+            .values()
+            .flatten()
+            .filter(|r| self.placement(r).0 == group && !same(r, room))
+            .collect();
+        order.sort_by(|a, b| self.compare(a, b));
+        if let Some(index) = order.iter().position(|r| same(r, target)) {
+            order.insert(index + usize::from(after), room);
+            for (i, r) in order.iter().enumerate() {
+                self.place(r, group.clone(), i as i64);
+            }
+        }
+    }
     fn placement(&self, room: &Room) -> (String, i64) {
         self.placements
             .get(room.client().user_id().unwrap().as_str())
@@ -184,17 +217,7 @@ pub(super) fn install(
                                 || room.room_id().as_str().contains(&query))
                     })
                     .collect();
-                rooms.sort_by(|a, b| {
-                    match layout.sort {
-                        1 => b.recency_stamp().cmp(&a.recency_stamp()),
-                        2 => room_name(a)
-                            .to_lowercase()
-                            .cmp(&room_name(b).to_lowercase()),
-                        3 => b.num_unread_messages().cmp(&a.num_unread_messages()),
-                        _ => layout.placement(a).1.cmp(&layout.placement(b).1),
-                    }
-                    .then_with(|| a.room_id().cmp(b.room_id()))
-                });
+                rooms.sort_by(|a, b| layout.compare(a, b));
                 for room in rooms {
                     let count = room.num_unread_messages();
                     let mentions = room.num_unread_mentions();
@@ -570,6 +593,48 @@ pub(super) fn install(
             save();
         }
     ));
+    for (label, after) in [("Move room up", false), ("Move room down", true)] {
+        let button = gtk::Button::with_label(label);
+        button.set_widget_name(if after {
+            "room-move-down"
+        } else {
+            "room-move-up"
+        });
+        tools.append(&button);
+        button.connect_clicked(glib::clone!(
+            #[strong]
+            rows,
+            #[strong]
+            selection,
+            #[strong]
+            layout,
+            #[strong]
+            state,
+            #[strong]
+            sort,
+            #[strong]
+            save,
+            move |_| {
+                let index = selection.selected() as usize;
+                let pair = {
+                    let rows = rows.borrow();
+                    index
+                        .checked_add_signed(if after { 1 } else { -1 })
+                        .and_then(|i| Some((rows.get(index)?.clone(), rows.get(i)?.clone())))
+                };
+                if let Some((Row::Room(room), Row::Room(target))) = pair {
+                    let mut data = layout.borrow_mut();
+                    if data.placement(&room).0 != data.placement(&target).0 {
+                        return;
+                    }
+                    data.move_relative(&state.borrow(), &room, &target, after);
+                    drop(data);
+                    sort.set_selected(0);
+                    save();
+                }
+            }
+        ));
+    }
     let dragging = Rc::new(RefCell::new(None::<Row>));
     factory.connect_setup(glib::clone!(
         #[strong]
@@ -579,7 +644,7 @@ pub(super) fn install(
         #[strong]
         save,
         #[strong]
-        status,
+        sort,
         move |_, object| {
             let item = object.downcast_ref::<gtk::ListItem>().unwrap();
             let widget = item.child().unwrap();
@@ -622,12 +687,12 @@ pub(super) fn install(
                 #[strong]
                 save,
                 #[strong]
-                status,
+                sort,
                 #[strong]
                 dragging,
                 #[upgrade_or]
                 false,
-                move |_, _, _, _| {
+                move |_, _, _, y| {
                     let Some(src) = dragging.borrow_mut().take() else {
                         return false;
                     };
@@ -650,41 +715,13 @@ pub(super) fn install(
                         }
                         (Row::Room(room), Row::Header(group)) => data.place(&room, group, i64::MAX),
                         (Row::Room(room), Row::Room(target)) => {
-                            let group = data.placement(&target).0;
-                            if data.sort != 0 {
-                                if data.placement(&room).0 == group {
-                                    status.set_text("Select Manual order to reorder rooms");
-                                    return false;
-                                }
-                                data.place(&room, group, i64::MAX);
-                            } else {
-                                let account = room.client().user_id().unwrap().to_owned();
-                                let mut positions: Vec<_> = state
-                                    .borrow()
-                                    .rooms
-                                    .values()
-                                    .flatten()
-                                    .filter(|r| {
-                                        data.placement(r).0 == group
-                                            && !(r.room_id() == room.room_id()
-                                                && r.client().user_id() == Some(&account))
-                                    })
-                                    .cloned()
-                                    .collect();
-                                positions
-                                    .sort_by_key(|r| (data.placement(r).1, r.room_id().to_owned()));
-                                let index = positions
-                                    .iter()
-                                    .position(|r| {
-                                        r.room_id() == target.room_id()
-                                            && r.client().user_id() == target.client().user_id()
-                                    })
-                                    .unwrap_or(positions.len());
-                                positions.insert(index, room);
-                                for (i, r) in positions.iter().enumerate() {
-                                    data.place(r, group.clone(), i as i64);
-                                }
-                            }
+                            let after =
+                                item.child().is_some_and(|w| y > f64::from(w.height()) / 2.);
+                            data.move_relative(&state.borrow(), &room, &target, after);
+                            drop(data);
+                            sort.set_selected(0);
+                            save();
+                            return true;
                         }
                         _ => return false,
                     }

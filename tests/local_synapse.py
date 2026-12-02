@@ -25,7 +25,7 @@ def api(base, path, data, token=None, method="POST"):
         return json.load(response)
 
 
-def run(executable, args):
+def run(executable, args, demo=False):
     with tempfile.TemporaryDirectory() as directory:
         config_path = Path(directory, "homeserver.yaml")
         subprocess.run(["synapse_homeserver", "--server-name", "localhost", "--config-path",
@@ -89,7 +89,7 @@ def run(executable, args):
             password = secrets.token_urlsafe()
             token = api(base, "register", dict(username="probe", password=password,
                                                auth={"type": "m.login.dummy"}))["access_token"]
-            preview = bool(os.environ.get("MATRIX_TEST_SCREENSHOT"))
+            preview = demo or bool(os.environ.get("MATRIX_TEST_SCREENSHOT"))
             title = "Design room" if preview else "Fixture room"
             room = api(base, "createRoom", {"name": title}, token)["room_id"]
             event = api(base, f"rooms/{room}/send/m.room.message/one",
@@ -168,7 +168,7 @@ def run(executable, args):
                        XDG_DATA_HOME=str(Path(directory, "app-data")),
                        XDG_CONFIG_HOME=directory, XDG_CACHE_HOME=directory)
             # The outage test owns this second process so it can stop and restart it.
-            if total == 1 and (not any("::" in arg for arg in args) or any("independent_servers" in arg for arg in args)):
+            if not demo and total == 1 and (not any("::" in arg for arg in args) or any("independent_servers" in arg for arg in args)):
                 other = Path(directory, "secondary")
                 other.mkdir()
                 subprocess.run(["synapse_homeserver", "--server-name", "secondary.test",
@@ -185,7 +185,15 @@ def run(executable, args):
                            trusted_key_servers=[], federation_domain_whitelist=[])
                 secondary_config.write_text(yaml.safe_dump(cfg))
                 env.update(MATRIX_TEST_SECOND_DIR=str(other), MATRIX_TEST_SECOND_PORT=str(secondary_port))
-            subprocess.run([executable, *args], env=env, check=True, timeout=240)
+            if demo:
+                print(f"Demo homeserver: http://127.0.0.1:{port}\n"
+                      f"Username: probe   Password: {password}\n"
+                      f"Username: peer    Password: {peer_password}", flush=True)
+                # The isolated keyring uses its own runtime directory.
+                display = env.get("WAYLAND_DISPLAY")
+                if display and not os.path.isabs(display):
+                    env["WAYLAND_DISPLAY"] = os.path.join(os.environ["XDG_RUNTIME_DIR"], display)
+            subprocess.run([executable, *args], env=env, check=True, timeout=None if demo else 240)
         finally:
             cas.shutdown()
             cas.server_close()
@@ -194,4 +202,8 @@ def run(executable, args):
 
 
 if __name__ == "__main__":
-    run(str(Path(sys.argv[1]).resolve()), sys.argv[2:])
+    args = sys.argv[1:]
+    demo = args[:1] == ["--demo"]
+    if demo:
+        args = args[1:]
+    run(str(Path(args[0]).resolve()), args[1:], demo)

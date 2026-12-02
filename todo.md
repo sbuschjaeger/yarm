@@ -19,6 +19,13 @@
 - [x] Apply font family and point size across the GTK client, adjust the size with Ctrl++ and Ctrl+−, reload the saved font and restore the GNOME default.
 - [x] Build the Premium grammar POST with the documented form fields and fixed HTTPS destination. Verify that custom endpoints receive no Premium credentials and exercise save, restore and forget through the GTK controls and a private keyring.
 
+- [x] Add system, light and dark appearance preferences, native minimize controls, a compact room header and wider message bubbles.
+- [x] Reorder rooms within a group by dropping above or below a room or by using the sidebar menu. Exercise both the saved layout and the move controls.
+- [x] Send Matrix Markdown from the composer and verify the formatted body on another device. Expose reply, edit and other available actions beside messages.
+- [x] Show inline JPEG previews and a download button for attachments. Verify a dropped JPEG produces a mapped GTK picture with a paintable.
+- [x] Align the empty composer hint with the text and hide it while typing. Add a persisted scroll-after-send preference.
+- [x] Provide a disposable interactive demo with seeded accounts, rooms and messages.
+
 ## Remaining verification
 
 - [ ] Verify a paid LanguageTool response with a valid Premium API account. The request-contract and credential-storage tests use synthetic credentials.

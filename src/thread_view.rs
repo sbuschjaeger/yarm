@@ -131,7 +131,7 @@ impl ThreadView {
                 }
                 button.set_sensitive(false);
                 let revision = view.version.get();
-                let message = RoomMessageEventContent::text_plain(&text);
+                let message = RoomMessageEventContent::text_markdown(&text);
                 let task = view
                     .runtime
                     .spawn(async move { t.send(message.into()).await });

@@ -17,6 +17,36 @@ pub fn install(window: &gtk::ApplicationWindow, host: &gtk::Box) {
         }
     }
     let group = adw::PreferencesGroup::builder().title("Appearance").build();
+    let style = adw::StyleManager::default();
+    let theme_file = glib::user_config_dir().join("matrix-native-dev/color-scheme");
+    let scheme = gtk::DropDown::from_strings(&["System", "Light", "Dark"]);
+    scheme.set_widget_name("color-scheme");
+    scheme.set_valign(gtk::Align::Center);
+    let scheme_row = adw::ActionRow::builder().title("Color scheme").build();
+    adw::prelude::ActionRowExt::add_suffix(&scheme_row, &scheme);
+    adw::prelude::PreferencesGroupExt::add(&group, &scheme_row);
+    let apply_scheme = move |choice| {
+        style.set_color_scheme(match choice {
+            1 => adw::ColorScheme::ForceLight,
+            2 => adw::ColorScheme::ForceDark,
+            _ => adw::ColorScheme::Default,
+        })
+    };
+    let choice = std::fs::read_to_string(&theme_file)
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|n| *n < 3)
+        .unwrap_or(0);
+    scheme.set_selected(choice);
+    apply_scheme(choice);
+    scheme.connect_selected_notify(move |s| {
+        apply_scheme(s.selected());
+        if let Err(e) = std::fs::create_dir_all(theme_file.parent().unwrap())
+            .and_then(|_| std::fs::write(&theme_file, s.selected().to_string()))
+        {
+            glib::g_warning!("matrix-native", "Cannot save appearance: {e}");
+        }
+    });
     let row = adw::ActionRow::builder().title("Font family").build();
     let font = gtk::FontDialogButton::new(Some(gtk::FontDialog::new()));
     font.set_widget_name("font-family");

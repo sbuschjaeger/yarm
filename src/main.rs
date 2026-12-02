@@ -189,32 +189,13 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     let conversation = gtk::Box::new(gtk::Orientation::Vertical, 6);
     let heading = gtk::Label::builder().xalign(0.).build();
     heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    heading.add_css_class("title-3");
+    heading.add_css_class("heading");
     heading.set_text("Matrix");
-    let subtitle = gtk::Label::builder()
-        .label("Choose a room")
-        .xalign(0.)
-        .build();
-    subtitle.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    subtitle.add_css_class("dim-label");
-    subtitle.add_css_class("caption");
-    let room_avatar = adw::Avatar::new(34, Some("Matrix"), true);
-    let titles = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    titles.append(&heading);
-    let security_line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    let lock = gtk::Image::from_icon_name("changes-prevent-symbolic");
-    lock.set_pixel_size(12);
-    lock.set_tooltip_text(Some("End-to-end encrypted"));
-    lock.set_visible(false);
-    security_line.append(&lock);
-    security_line.append(&subtitle);
-    titles.append(&security_line);
     let room_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     room_header.add_css_class("room-toolbar");
     room_header.append(&browse);
-    room_header.append(&room_avatar);
-    titles.set_hexpand(true);
-    room_header.append(&titles);
+    heading.set_hexpand(true);
+    room_header.append(&heading);
 
     let room_info = gtk::Label::builder()
         .selectable(true)
@@ -295,9 +276,13 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     compose_row.set_visible(false);
     composer.set_top_margin(10);
     composer.set_bottom_margin(10);
+    composer.set_left_margin(4);
     let compose_overlay = gtk::Overlay::new();
     let placeholder = gtk::Label::builder()
         .label("Message…")
+        .valign(gtk::Align::Start)
+        .margin_top(10)
+        .margin_start(4)
         .halign(gtk::Align::Start)
         .can_target(false)
         .build();
@@ -307,7 +292,16 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     buffer.connect_changed(glib::clone!(
         #[strong]
         placeholder,
-        move |b| placeholder.set_visible(b.char_count() == 0)
+        #[weak]
+        composer,
+        move |b| placeholder.set_visible(b.char_count() == 0 && !composer.has_focus())
+    ));
+    composer.connect_has_focus_notify(glib::clone!(
+        #[strong]
+        placeholder,
+        #[strong]
+        buffer,
+        move |view| placeholder.set_visible(buffer.char_count() == 0 && !view.has_focus())
     ));
     compose_row.append(
         &gtk::ScrolledWindow::builder()
@@ -465,7 +459,32 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             }
         }
     ));
+    let follow_send = gtk::CheckButton::with_label("Scroll to the newest message after sending");
+    follow_send.set_widget_name("scroll-after-send");
+    let follow_file = glib::user_config_dir().join("matrix-native-dev/scroll-after-send");
+    follow_send.set_active(std::fs::read_to_string(&follow_file).map_or(true, |v| v == "true"));
+    follow_send.connect_toggled(glib::clone!(
+        #[strong]
+        status,
+        move |button| {
+            let result = std::fs::create_dir_all(follow_file.parent().unwrap())
+                .and_then(|_| std::fs::write(&follow_file, button.is_active().to_string()));
+            if let Err(e) = result {
+                status.set_text(&e.to_string());
+            }
+        }
+    ));
+    writing.append(&follow_send);
+    let latest = gtk::Button::with_label("Jump to latest");
     send.connect_clicked(glib::clone!(
+        #[strong]
+        follow_send,
+        #[strong]
+        latest,
+        #[strong]
+        list,
+        #[strong]
+        model,
         #[strong]
         state,
         #[strong]
@@ -487,12 +506,20 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             };
             let generation = s.generation;
             let message =
-                matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
+                matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_markdown(
                     text.clone(),
                 );
             let task = runtime.spawn(async move { timeline.send(message.into()).await });
             button.set_sensitive(false);
             glib::spawn_future_local(glib::clone!(
+                #[strong]
+                follow_send,
+                #[strong]
+                latest,
+                #[strong]
+                list,
+                #[strong]
+                model,
                 #[strong]
                 button,
                 #[strong]
@@ -509,6 +536,13 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                                     == text
                             {
                                 buffer.set_text("");
+                            }
+                            if generation == state.borrow().generation && follow_send.is_active() {
+                                if latest.is_visible() {
+                                    latest.emit_clicked();
+                                } else if let Some(last) = model.n_items().checked_sub(1) {
+                                    list.scroll_to(last, gtk::ListScrollFlags::NONE, None);
+                                }
                             }
                         }
                         Ok(Err(e)) => status.set_text(&e.to_string()),
@@ -541,7 +575,6 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             }
         }
     ));
-    let latest = gtk::Button::with_label("Jump to latest");
     latest.set_visible(false);
     conversation.prepend(&latest);
     let chats = chats::Chats::new(glib::clone!(
@@ -560,13 +593,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         #[strong]
         heading,
         #[strong]
-        subtitle,
-        #[strong]
         info,
-        #[strong]
-        lock,
-        #[strong]
-        room_avatar,
         move || {
             thread.close();
             let mut s = state.borrow_mut();
@@ -589,11 +616,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             compose_row.set_visible(false);
             content_stack.set_visible_child_name("welcome");
             heading.set_text("Matrix");
-            subtitle.set_text("Choose a room");
             info.set_visible(false);
-            lock.set_visible(false);
-            room_avatar.set_custom_image(gtk::gdk::Paintable::NONE);
-            room_avatar.set_text(None);
         }
     ));
     let open: search::Open = Rc::new(glib::clone!(
@@ -609,8 +632,6 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         tx,
         #[strong]
         latest,
-        #[strong]
-        avatars,
         #[strong]
         compose_row,
         #[strong]
@@ -636,20 +657,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             compose_row.set_visible(true);
             let title = backend::room_name(&room);
             heading.set_text(&title);
-            room_avatar.set_text(Some(&title));
-            let weak_state = Rc::downgrade(&state);
-            let room_id = room.room_id().to_owned();
-            let owner = account.clone();
-            avatars.bind(&room_avatar, room.client(), room.avatar_url(), move || {
-                weak_state.upgrade().is_some_and(|s| {
-                    s.borrow()
-                        .selected
-                        .as_ref()
-                        .is_some_and(|(a, r)| *a == owner && r.room_id() == room_id)
-                })
-            });
             let security = room.encryption_state();
-            lock.set_visible(security.is_encrypted());
             let protection = if security.is_encrypted() {
                 "End-to-end encrypted"
             } else if security.is_unknown() {
@@ -657,8 +665,6 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             } else {
                 "Unencrypted room"
             };
-            subtitle.set_text(room.client().user_id().unwrap().server_name().as_str());
-            subtitle.set_tooltip_text(Some(&account));
             info.set_visible(true);
             room_info.set_text(&format!(
                 "{}\n{}\n{}\n{}{}",
@@ -743,6 +749,33 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         .child(&toast)
         .build();
     let titlebar = gtk::HeaderBar::new();
+    let decoration = gtk::Settings::for_display(&gtk::prelude::WidgetExt::display(&window));
+    let sync_decoration = glib::clone!(
+        #[weak]
+        titlebar,
+        move |settings: &gtk::Settings| {
+            let layout = settings
+                .gtk_decoration_layout()
+                .unwrap_or_else(|| ":close".into());
+            if layout.split([',', ':']).any(|s| s == "minimize") {
+                titlebar.set_decoration_layout(None);
+                return;
+            }
+            let (left, right) = layout.split_once(':').unwrap_or(("", layout.as_str()));
+            let mut sides = [left.to_owned(), right.to_owned()];
+            let side = usize::from(!left.split(',').any(|s| s == "close"));
+            let mut buttons: Vec<_> = sides[side].split(',').filter(|s| !s.is_empty()).collect();
+            let pos = buttons
+                .iter()
+                .position(|s| matches!(*s, "close" | "maximize"))
+                .unwrap_or(buttons.len());
+            buttons.insert(pos, "minimize");
+            sides[side] = buttons.join(",");
+            titlebar.set_decoration_layout(Some(&sides.join(":")));
+        }
+    );
+    sync_decoration(&decoration);
+    decoration.connect_gtk_decoration_layout_notify(sync_decoration);
     titlebar.pack_start(&find);
     window.set_titlebar(Some(&titlebar));
     appearance::install(&window, &appearance);

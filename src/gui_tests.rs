@@ -998,8 +998,142 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         new_win.destroy();
     }
 
+    if scale == 1 {
+        conversation_flows(&win, &editor, &get)?;
+    }
     gtk::gio::bus_unown_name(owner);
     bus.unregister_object(registration)?;
     win.close();
+    Ok(())
+}
+
+#[allow(deprecated, reason = "Message actions use GtkDialog")]
+fn conversation_flows(
+    win: &gtk::Window,
+    editor: &sourceview5::View,
+    get: &impl Fn(&str) -> gtk::Widget,
+) -> Result<(), backend::Failure> {
+    let details = get("room-details-text").downcast::<gtk::Label>().unwrap();
+    let run =
+        |kind: &str, account: &str, input: &str, submit: &str| -> Result<(), backend::Failure> {
+            gtk::prelude::WidgetExt::activate_action(win, &format!("win.{kind}"), None)?;
+            let accounts = get("conversation-account")
+                .downcast::<gtk::DropDown>()
+                .unwrap();
+            let model = accounts.model().unwrap();
+            accounts.set_selected(
+                (0..model.n_items())
+                    .find(|&n| {
+                        model
+                            .item(n)
+                            .and_downcast::<gtk::StringObject>()
+                            .is_some_and(|s| s.string() == account)
+                    })
+                    .ok_or("Missing identity")?,
+            );
+            get("conversation-input")
+                .downcast::<gtk::Entry>()
+                .unwrap()
+                .set_text(input);
+            let button = get(&format!("conversation-{submit}"))
+                .downcast::<gtk::Button>()
+                .unwrap();
+            let dialog = button.root().and_downcast::<gtk::Window>().unwrap();
+            button.emit_clicked();
+            wait(|| !dialog.is_visible())?;
+            Ok(())
+        };
+    let probe = "@probe:localhost";
+    let peer = "@peer:localhost";
+    let banner = get("pending-invitations");
+    run("dm", probe, peer, "dm")?;
+    wait(|| banner.is_visible())?;
+    run("invitations", peer, "", "accept")?;
+    wait(|| details.text().contains(peer) && details.text().contains("End-to-end encrypted"))?;
+    let room_id = details.text().lines().nth(1).unwrap().to_string();
+    let event = env::var("MATRIX_TEST_EVENT")?;
+    let fixture = matrix_sdk::ruma::RoomId::parse(env::var("MATRIX_TEST_ROOM")?)?;
+    let link = fixture
+        .matrix_to_event_uri(matrix_sdk::ruma::EventId::parse(event)?)
+        .to_string();
+    editor
+        .buffer()
+        .set_text(&format!("[Meeting notes]({link})"));
+    get("send-message")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    wait(|| editor.buffer().char_count() == 0)?;
+    run("dm", probe, peer, "dm")?;
+    assert!(details.text().contains(&room_id));
+    fn linked(w: &gtk::Widget) -> Option<gtk::Label> {
+        if let Some(l) = w.downcast_ref::<gtk::Label>()
+            && l.label().contains("<a href=")
+            && l.text().contains("Meeting notes")
+        {
+            return Some(l.clone());
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            if let Some(l) = linked(&c) {
+                return Some(l);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+    let timeline = get("timeline");
+    wait(|| linked(&timeline).is_some())?;
+    let list = timeline.clone().downcast::<gtk::ListView>().unwrap();
+    let last = list.model().unwrap().n_items() - 1;
+    list.emit_by_name::<()>("activate", &[&last]);
+    let dialog = || {
+        gtk::Window::list_toplevels().iter().find_map(|w| {
+            let w = w.clone().downcast::<gtk::Dialog>().ok()?;
+            (w.is_visible() && w.title().as_deref() == Some("Message actions")).then_some(w)
+        })
+    };
+    wait(|| dialog().is_some())?;
+    get("message-action-text")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .set_text("I read the notes");
+    #[allow(deprecated)]
+    dialog().unwrap().response(gtk::ResponseType::Other(1));
+    fn has_excerpt(w: &gtk::Widget) -> bool {
+        if let Some(l) = w.downcast_ref::<gtk::Label>()
+            && l.text().contains("↳")
+            && l.text().contains("Meeting notes")
+            && l.text().contains("I read the notes")
+        {
+            return true;
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            if has_excerpt(&c) {
+                return true;
+            }
+            child = c.next_sibling();
+        }
+        false
+    }
+    wait(|| has_excerpt(&timeline))?;
+    linked(&timeline)
+        .unwrap()
+        .emit_by_name::<bool>("activate-link", &[&link]);
+    wait(|| details.text().contains(fixture.as_str()) && get("history-forward").is_visible())?;
+    run("create", probe, "Project handoff", "create")?;
+    run("invite", probe, peer, "invite")?;
+    wait(|| banner.is_visible())?;
+    run("invitations", peer, "", "decline")?;
+    wait(|| !banner.is_visible())?;
+    run("invite", probe, peer, "invite")?;
+    wait(|| banner.is_visible())?;
+    let join = details.text().lines().nth(1).unwrap().to_string();
+    run("join", peer, &join, "join")?;
+    run("leave", peer, "", "leave")?;
+    run("join", peer, "#fixture:localhost", "join")?;
+    assert!(details.text().contains(fixture.as_str()));
+    assert!(details.text().lines().any(|line| line == peer));
     Ok(())
 }

@@ -2,6 +2,10 @@
 
 Build and launch with `cargo run --locked`. Choose **Add account** on the welcome screen or open **Preferences** from the sidebar menu. Enter the homeserver URL and username, then sign in. **Remember session** stores the Matrix session and the key for its encrypted SQLite store and search index in Secret Service. Clear the checkbox for a temporary session. Additional sign-ins add accounts to the same sidebar.
 
+Use **+** beside the **Rooms** heading to start a direct message, create a private encrypted room, or open a room ID, alias, or Matrix link. Choose the account that should act. Pending invitations appear above the room filter. Open **Room details** to invite someone or leave the room.
+
+Web links open in your browser. Matrix room and event links open under the account that received the message. For a room you have yet to join, review the account and confirm. Click a reply excerpt to jump to the original message.
+
 The sidebar shows rooms from every active account together. Each room names its account, and a dimmed row indicates an offline server. Opening a room adds a tab. **Ctrl+Page Up** and **Ctrl+Page Down** switch tabs. **Ctrl+W** closes the current tab. On narrow windows, **Show rooms** opens the sidebar over the conversation. Drag rooms between groups and use the pencil beside a group to rename it. Select a room to read and send messages. Scrolling to the top loads older history. Use **Ctrl+K** for room and local message search. Activate a message to reply, edit, react or open its thread alongside the conversation. Each thread has its own reply field. Desktop settings control background sync and notification previews. LanguageTool is opt-in under **Grammar**. Its default endpoint is a user-managed service at `http://127.0.0.1:8081/v2/check`.
 
 Under **Preferences → Appearance**, choose System, Light or Dark, change the font family and point size, or select **Use system font** to follow GNOME again. **Ctrl++** and **Ctrl+−** change size by one point. **Ctrl+=** and the numeric keypad also work.

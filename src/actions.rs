@@ -80,7 +80,11 @@ pub fn sender_name(event: &EventTimelineItem) -> &str {
     }
     event.sender().as_str()
 }
-pub fn render(event: &EventTimelineItem, continuation: bool) -> String {
+pub fn render(
+    room_id: &matrix_sdk::ruma::RoomId,
+    event: &EventTimelineItem,
+    continuation: bool,
+) -> String {
     let seconds = u64::from(event.timestamp().get()) / 1000;
     let time = glib::DateTime::from_unix_local(seconds as i64)
         .and_then(|v| v.format("%H:%M"))
@@ -151,7 +155,7 @@ pub fn render(event: &EventTimelineItem, continuation: bool) -> String {
     let body = formatted
         .filter(|f| f.body.len() < 65536)
         .map(|f| crate::formatting::markup(&f.body))
-        .unwrap_or_else(|| glib::markup_escape_text(body).to_string());
+        .unwrap_or_else(|| crate::formatting::plain(body));
     let edited = if event.content().as_message().is_some_and(|m| m.is_edited()) {
         " · edited"
     } else {
@@ -167,12 +171,32 @@ pub fn render(event: &EventTimelineItem, continuation: bool) -> String {
     let body = if let Some(reply) = event.content().in_reply_to() {
         let context = match reply.event {
             matrix_sdk_ui::timeline::TimelineDetails::Ready(parent) => {
-                format!("Reply to {}", parent.sender)
+                let excerpt = parent
+                    .content
+                    .as_message()
+                    .map(|m| m.body().chars().take(121).collect::<String>())
+                    .unwrap_or_default();
+                let short: String = excerpt.chars().take(120).collect();
+                let short = short.split_whitespace().collect::<Vec<_>>().join(" ");
+                if short.is_empty() {
+                    parent.sender.to_string()
+                } else {
+                    format!(
+                        "{} · {short}{}",
+                        parent.sender,
+                        if excerpt.chars().count() > 120 {
+                            "…"
+                        } else {
+                            ""
+                        }
+                    )
+                }
             }
             _ => "Reply".to_owned(),
         };
         format!(
-            "<small>↳ {}</small>\n{body}",
+            "<small><a href=\"{}\">↳ {}</a></small>\n{body}",
+            glib::markup_escape_text(&room_id.matrix_to_event_uri(reply.event_id).to_string()),
             glib::markup_escape_text(&context)
         )
     } else {
@@ -236,14 +260,17 @@ pub(super) fn install(
             let text = gtk::Entry::builder()
                 .placeholder_text("Reply, replacement text, or reaction")
                 .build();
-            dialog.content_area().append(
-                &gtk::Label::builder()
-                    .use_markup(true)
-                    .label(render(&event, false))
-                    .wrap(true)
-                    .max_width_chars(60)
-                    .build(),
-            );
+            let preview = gtk::Label::builder().use_markup(true).label(render(room.room_id(), &event, false)).wrap(true).max_width_chars(60).build();
+            let owner=room.client().user_id().unwrap().to_string();
+            preview.connect_activate_link(glib::clone!(#[weak] window, #[weak] dialog, #[upgrade_or] glib::Propagation::Stop, move |_,url| {
+                if crate::conversations::is_matrix_link(url) {
+                    dialog.response(gtk::ResponseType::Cancel);
+                    let _=gtk::prelude::WidgetExt::activate_action(&window,"win.matrix-link",Some(&(&owner,url).to_variant()));
+                    glib::Propagation::Stop
+                } else {glib::Propagation::Proceed}
+            }));
+            dialog.content_area().append(&preview);
+            text.set_widget_name("message-action-text");
             dialog.content_area().append(&text);
             dialog.add_button("Cancel", gtk::ResponseType::Cancel);
             for (label, id) in [("Reply", 1), ("React", 2), ("Thread", 3)] {

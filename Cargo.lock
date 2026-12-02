@@ -2624,6 +2624,7 @@ dependencies = [
  "matrix-sdk-crypto",
  "matrix-sdk-ui",
  "mime",
+ "regex",
  "reqwest",
  "ruma-html",
  "rusqlite",

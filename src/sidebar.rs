@@ -116,7 +116,28 @@ pub(super) fn install(
         move |_| pop.popdown()
     ));
     tools.append(&prefs);
+    let add_menu = gtk::gio::Menu::new();
+    for (label, action) in [
+        ("Direct message…", "dm"),
+        ("Create private room…", "create"),
+        ("Open or join room…", "join"),
+        ("Invitations…", "invitations"),
+    ] {
+        add_menu.append(Some(label), Some(&format!("win.{action}")));
+    }
+    let add = gtk::MenuButton::builder()
+        .icon_name("list-add-symbolic")
+        .tooltip_text("Start a conversation")
+        .menu_model(&add_menu)
+        .build();
+    bar.pack_end(&add);
     side.append(&bar);
+    let invites = gtk::Button::builder()
+        .action_name("win.invitations")
+        .visible(false)
+        .build();
+    invites.set_widget_name("pending-invitations");
+    side.append(&invites);
     filter.set_margin_start(10);
     filter.set_margin_end(10);
     filter.set_margin_top(6);
@@ -176,6 +197,13 @@ pub(super) fn install(
         selection,
         move || {
             let mut state = state.borrow_mut();
+            let count: usize = state
+                .accounts
+                .values()
+                .map(|(a, _)| a.client.invited_rooms().len())
+                .sum();
+            invites.set_visible(count > 0);
+            invites.set_label(&format!("Room invitations ({count})"));
             let layout = layout.borrow();
             state.groups = layout
                 .placements

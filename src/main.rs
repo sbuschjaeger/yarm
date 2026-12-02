@@ -5,6 +5,7 @@ mod appearance;
 mod avatars;
 mod backend;
 mod chats;
+mod conversations;
 mod desktop;
 mod editor;
 mod formatting;
@@ -203,7 +204,23 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         .max_width_chars(40)
         .xalign(0.)
         .build();
-    let info_pop = gtk::Popover::builder().child(&room_info).build();
+    let details = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    room_info.set_widget_name("room-details-text");
+    details.append(&room_info);
+    let info_pop = gtk::Popover::builder().child(&details).build();
+    for (name, action) in [
+        ("Invite someone…", "win.invite"),
+        ("Leave room…", "win.leave"),
+    ] {
+        let button = gtk::Button::with_label(name);
+        button.set_action_name(Some(action));
+        button.connect_clicked(glib::clone!(
+            #[weak]
+            info_pop,
+            move |_| info_pop.popdown()
+        ));
+        details.append(&button);
+    }
     let info = gtk::MenuButton::builder()
         .icon_name("dialog-information-symbolic")
         .tooltip_text("Room details")
@@ -884,6 +901,13 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         open.clone(),
         runtime.clone(),
         &status,
+    );
+    conversations::install(
+        &window,
+        state.clone(),
+        open.clone(),
+        chats.clone(),
+        runtime.clone(),
     );
     let sidebar = sidebar::install(
         &pane,

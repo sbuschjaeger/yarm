@@ -28,6 +28,9 @@
 
 - [x] Add independent, persisted Appearance switches for classic messages and compact room and chat layouts. Keep account identity available in each room tooltip.
 
+- [x] Start or reopen a DM by Matrix ID, create an encrypted private room, choose the sending account, accept or decline an invitation, invite a user and leave a room.
+- [x] Preserve Markdown link destinations, linkify plain web URLs and route Matrix room, user and event links from the receiving account. Show a linked excerpt of a reply’s parent, fetching missing parent details when available.
+
 ## Remaining verification
 
 - [ ] Verify a paid LanguageTool response with a valid Premium API account. The request-contract and credential-storage tests use synthetic credentials.

@@ -91,7 +91,7 @@ def run(executable, args, demo=False):
                                                auth={"type": "m.login.dummy"}))["access_token"]
             preview = demo or bool(os.environ.get("MATRIX_TEST_SCREENSHOT"))
             title = "Design room" if preview else "Fixture room"
-            room = api(base, "createRoom", {"name": title}, token)["room_id"]
+            room = api(base, "createRoom", {"name": title, "room_alias_name": "fixture"}, token)["room_id"]
             event = api(base, f"rooms/{room}/send/m.room.message/one",
                         dict(msgtype="m.text", body="feasibility"), token, "PUT")["event_id"]
             peer_password = secrets.token_urlsafe()

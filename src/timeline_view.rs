@@ -55,15 +55,40 @@ pub fn new(
         move |_, obj| {
             let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
             let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            row.append(
-                &gtk::Label::builder()
-                    .hexpand(true)
-                    .wrap_mode(gtk::pango::WrapMode::WordChar)
-                    .wrap(true)
-                    .xalign(0.)
-                    .selectable(true)
-                    .build(),
-            );
+            let label = gtk::Label::builder()
+                .hexpand(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .wrap(true)
+                .xalign(0.)
+                .selectable(true)
+                .build();
+            label.connect_activate_link(glib::clone!(
+                #[weak]
+                item,
+                #[upgrade_or]
+                glib::Propagation::Stop,
+                move |label, url| {
+                    if crate::conversations::is_matrix_link(url) {
+                        if let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() {
+                            let owner = obj
+                                .borrow::<Row>()
+                                .room
+                                .client()
+                                .user_id()
+                                .unwrap()
+                                .to_string();
+                            let _ = label.activate_action(
+                                "win.matrix-link",
+                                Some(&(owner, url).to_variant()),
+                            );
+                        }
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                }
+            ));
+            row.append(&label);
             row.append(
                 &gtk::Picture::builder()
                     .content_fit(gtk::ContentFit::Contain)
@@ -221,7 +246,11 @@ pub fn new(
             }
         }
         let label = widget.first_child().and_downcast::<gtk::Label>().unwrap();
-        label.set_markup(&actions::render(event, row.continuation));
+        label.set_markup(&actions::render(
+            row.room.room_id(),
+            event,
+            row.continuation,
+        ));
         let replies = widget.last_child().and_downcast::<gtk::Button>().unwrap();
         replies.set_visible(false);
         if show_threads

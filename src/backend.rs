@@ -171,6 +171,14 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
                         )
                     })
                     .collect();
+                let signature = (
+                    signature,
+                    client
+                        .invited_rooms()
+                        .into_iter()
+                        .map(|r| r.room_id().to_owned())
+                        .collect::<std::collections::BTreeSet<_>>(),
+                );
                 if previous.as_ref() != Some(&signature) {
                     previous = Some(signature);
                     if output
@@ -242,7 +250,29 @@ pub async fn watch(room: Room, generation: u64, target: Option<Focus>, mut outpu
     }
     let (mut items, stream) = timeline.subscribe().await;
     futures_util::pin_mut!(stream);
+    let mut fetched = std::collections::HashSet::new();
+    let mut fetches = tokio::task::JoinSet::new();
     loop {
+        for event in items.iter().rev().filter_map(|i| i.as_event()) {
+            if fetches.len() >= 3 {
+                break;
+            }
+            if let Some(id) = event.event_id()
+                && event.content().in_reply_to().is_some_and(|r| {
+                    matches!(
+                        r.event,
+                        matrix_sdk_ui::timeline::TimelineDetails::Unavailable
+                    )
+                })
+                && fetched.insert(id.to_owned())
+            {
+                let timeline = timeline.clone();
+                let id = id.to_owned();
+                fetches.spawn(async move {
+                    let _ = timeline.fetch_details_for_event(&id).await;
+                });
+            }
+        }
         let lines = items
             .iter()
             .filter(|item| item.as_event().is_some())
@@ -255,7 +285,11 @@ pub async fn watch(room: Room, generation: u64, target: Option<Focus>, mut outpu
         {
             break;
         }
-        let Some(changes) = stream.next().await else {
+        let next = tokio::select! {
+            changes=stream.next()=>changes,
+            _=fetches.join_next(), if !fetches.is_empty()=>continue,
+        };
+        let Some(changes) = next else {
             break;
         };
         for change in changes {

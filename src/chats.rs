@@ -171,6 +171,19 @@ impl Chats {
             }
         }
     }
+    pub fn remove_room(&self, room: &Room) {
+        let tab = self
+            .entries
+            .borrow()
+            .iter()
+            .find(|(r, _)| {
+                r.room_id() == room.room_id() && r.client().user_id() == room.client().user_id()
+            })
+            .map(|(_, t)| t.clone());
+        if let Some(tab) = tab {
+            self.close(&tab);
+        }
+    }
     pub fn remove_account(&self, name: &str) {
         let mut tabs = self
             .entries

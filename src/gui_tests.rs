@@ -55,6 +55,13 @@ fn wait(mut ready: impl FnMut() -> bool) -> Result<(), backend::Failure> {
 #[ignore = "requires tests/local_synapse.py and a graphical session"]
 fn native_send_and_history() -> Result<(), backend::Failure> {
     gtk::init()?;
+    let code = formatting::markup(
+        "<pre><code class='language-rust'>fn main() { /* &lt;x&gt; */ }</code></pre>",
+    );
+    assert!(
+        code.contains("foreground=") && code.contains("&lt;x&gt;"),
+        "{code}"
+    );
     let runtime = Arc::new(Runtime::new()?);
     let app = gtk::Application::builder()
         .application_id("org.example.MatrixNativeDev.Test")
@@ -447,7 +454,10 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         .emit_clicked();
     let selection = model.clone().downcast::<gtk::SingleSelection>().unwrap();
     selection.set_selected(row_for("@probe:localhost").unwrap());
-    let move_into = |account: &str, group: &str| -> Result<(), backend::Failure> {
+    let drop_room = |account: &str,
+                     group: &str,
+                     neighbor: Option<(&str, bool)>|
+     -> Result<(), backend::Failure> {
         fn find(w: &gtk::Widget, account: &str, room: &str) -> Option<gtk::Widget> {
             if w.widget_name() == "room-item"
                 && w.tooltip_text()
@@ -481,8 +491,18 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         );
         rooms.scroll_to(0, gtk::ListScrollFlags::NONE, None);
         let name = format!("room-group-{group}");
-        wait(|| widget(rooms.upcast_ref(), &name).is_some())?;
-        let dest = get(&name)
+        let target = || match neighbor {
+            Some((other, _)) => find(rooms.upcast_ref(), other, &fixture_name),
+            None => widget(rooms.upcast_ref(), &name),
+        };
+        wait(|| target().is_some())?;
+        let target = target().unwrap();
+        let y = if neighbor.is_some_and(|(_, after)| after) {
+            f64::from(target.height())
+        } else {
+            0.
+        };
+        let dest = target
             .observe_controllers()
             .iter::<glib::Object>()
             .filter_map(Result::ok)
@@ -493,12 +513,12 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
             &[
                 &glib::BoxedValue("matrix-native-sidebar".to_value()),
                 &0.,
-                &0.
+                &y
             ]
         ));
         Ok(())
     };
-    move_into("@probe:localhost", "Personal")?;
+    drop_room("@probe:localhost", "Personal", None)?;
     assert_eq!(row_for("@probe:localhost"), Some(1));
     selection.set_selected(0);
     rooms.emit_by_name::<()>("activate", &[&0u32]);
@@ -526,21 +546,29 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
     rooms.emit_by_name::<()>("activate", &[&0u32]);
     assert_eq!(row_for("@probe:localhost"), Some(1));
 
+    let index = (0..model.n_items())
+        .find(|&i| {
+            model
+                .item(i)
+                .and_downcast::<gtk::StringObject>()
+                .is_some_and(|s| s.string() == "▾ Ungrouped")
+        })
+        .unwrap();
+    let expanded = model.n_items();
+    rooms.emit_by_name::<()>("activate", &[&index]);
+    assert!(model.n_items() < expanded);
+    rooms.emit_by_name::<()>("activate", &[&index]);
+    assert_eq!(model.n_items(), expanded);
     selection.set_selected(row_for("@peer:localhost").unwrap());
     group_name.set_text("Research");
-    move_into("@peer:localhost", "Research")?;
+    drop_room("@peer:localhost", "Research", None)?;
     let before = row_for("@probe:localhost").unwrap();
-    selection.set_selected(before);
-    let direction = if before == 1 {
-        "room-move-down"
-    } else {
-        "room-move-up"
-    };
-    get(direction)
-        .downcast::<gtk::Button>()
-        .unwrap()
-        .emit_clicked();
-    assert_ne!(row_for("@probe:localhost").unwrap(), before);
+    drop_room(
+        "@probe:localhost",
+        "Research",
+        Some(("@peer:localhost", before == 1)),
+    )?;
+    assert_ne!(before, row_for("@probe:localhost").unwrap());
     let room_line = get("room-item");
     let account = widget(&room_line, "room-account-label").unwrap();
     let bubbles = get("show-bubbles").downcast::<adw::SwitchRow>().unwrap();

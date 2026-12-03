@@ -102,6 +102,81 @@ fn table(node: NodeRef, out: &mut String) {
     out.push_str("</tt>");
     out.push('\n');
 }
+// Highlight only explicit fenced languages. Unknown languages and oversized blocks
+// retain the same escaped monospace rendering as inline code.
+fn highlighted_block(node: &NodeRef) -> Option<String> {
+    use gtk::prelude::*;
+    use sourceview5::prelude::BufferExt;
+    let code = node.children().find(|c| {
+        c.as_element()
+            .is_some_and(|e| e.name.local.as_ref() == "code")
+    })?;
+    let attrs = code.as_element()?.attrs.borrow();
+    let language = attrs
+        .iter()
+        .find(|a| a.name.local.as_ref() == "class")?
+        .value
+        .split_whitespace()
+        .find_map(|s| s.strip_prefix("language-"))?
+        .to_ascii_lowercase();
+    let mut source = String::new();
+    for child in code.children() {
+        source.push_str(&child.as_text()?.borrow());
+    }
+    if source.is_empty() || source.len() > 8192 || !gtk::is_initialized_main_thread() {
+        return None;
+    }
+    let id = match language.as_str() {
+        "javascript" => "js",
+        "ts" => "typescript",
+        "py" | "python" => "python3",
+        "bash" | "shell" => "sh",
+        "c++" => "cpp",
+        "rs" => "rust",
+        other => other,
+    };
+    let lang = sourceview5::LanguageManager::default().language(id)?;
+    let buf = sourceview5::Buffer::with_language(&lang);
+    let scheme = if adw::StyleManager::default().is_dark() {
+        "Adwaita-dark"
+    } else {
+        "Adwaita"
+    };
+    buf.set_style_scheme(
+        sourceview5::StyleSchemeManager::default()
+            .scheme(scheme)
+            .as_ref(),
+    );
+    buf.set_text(&source);
+    let (mut cursor, end) = buf.bounds();
+    buf.ensure_highlight(&cursor, &end);
+    let mut out = String::from("<tt>");
+    while cursor != end {
+        let color = cursor
+            .tags()
+            .iter()
+            .filter(|t| t.is_foreground_set())
+            .max_by_key(|t| t.priority())
+            .and_then(|t| t.foreground_rgba());
+        let mut next = cursor;
+        next.forward_to_tag_toggle(None::<&gtk::TextTag>);
+        let text = glib::markup_escape_text(&cursor.text(&next));
+        if let Some(c) = color {
+            let channel = |x: f32| (x * 255.).round() as u8;
+            out.push_str(&format!(
+                "<span foreground=\"#{:02x}{:02x}{:02x}\">{text}</span>",
+                channel(c.red()),
+                channel(c.green()),
+                channel(c.blue())
+            ));
+        } else {
+            out.push_str(&text);
+        }
+        cursor = next;
+    }
+    out.push_str("</tt>\n");
+    Some(out)
+}
 fn append(node: NodeRef, output: &mut String, detect_links: bool) {
     if let Some(text) = node.as_text() {
         if detect_links {
@@ -115,6 +190,12 @@ fn append(node: NodeRef, output: &mut String, detect_links: bool) {
         return;
     };
     let tag = element.name.local.as_ref();
+    if tag == "pre"
+        && let Some(code) = highlighted_block(&node)
+    {
+        output.push_str(&code);
+        return;
+    }
     if tag == "table" {
         table(node, output);
         return;

@@ -6,3 +6,4 @@ DBusActivatable=true
 Icon=org.example.MatrixNativeDev
 Categories=Network;InstantMessaging;
 StartupNotify=true
+X-GNOME-UsesNotifications=true

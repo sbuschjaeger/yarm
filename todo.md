@@ -20,7 +20,7 @@
 - [x] Build the Premium grammar POST with the documented form fields and fixed HTTPS destination. Verify that custom endpoints receive no Premium credentials and exercise save, restore and forget through the GTK controls and a private keyring.
 
 - [x] Add system, light and dark appearance preferences, native minimize controls, a compact room header and wider message bubbles.
-- [x] Reorder rooms within a group by dropping above or below a room or by using the sidebar menu. Exercise both the saved layout and the move controls.
+- [x] Reorder rooms within a group by dragging above or below another room. Verify the drop in GTK. The Ungrouped section also collapses and saves its state.
 - [x] Send Matrix Markdown from the composer and verify the formatted body on another device. Expose reply, edit and other available actions beside messages.
 - [x] Show inline JPEG previews and a download button for attachments. Verify a dropped JPEG produces a mapped GTK picture with a paintable.
 - [x] Align the empty composer hint with the text and hide it while typing. Add a persisted scroll-after-send preference.
@@ -52,6 +52,9 @@
 - [x] Render Markdown headings and tables, use inline reply/edit controls, a reusable emoji palette, file highlighting and one sidebar menu. Publish cached thread messages before fetching additional history.
 - [x] Send a 60-line message with bubbles off, verify that the insertion cursor scrolls and the timeline reaches its bottom, edit the message inline and verify a thumbs-up reaction on the rendered message in a disposable room.
 - [x] Verify the same edit and reaction in an encrypted DM, then restart in a separate process and restore the active conversation and both drafts.
+
+- [x] Install the native release, desktop launcher, icon and activation service under the user prefix. Verify desktop launch, Matrix notification targeting and GNOME Shell acceptance for the installed app ID.
+- [x] Move DM, create and join into tooltip-labeled sidebar icons. Render syntax colors for explicitly labeled Markdown fences using the installed GtkSourceView language definitions.
 
 ## Remaining verification
 

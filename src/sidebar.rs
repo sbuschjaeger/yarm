@@ -18,6 +18,8 @@ struct Layout {
     sort: u32,
     #[serde(default)]
     unread_only: bool,
+    #[serde(default)]
+    ungrouped_collapsed: bool,
 }
 impl Layout {
     fn compare(&self, a: &Room, b: &Room) -> std::cmp::Ordering {
@@ -117,24 +119,21 @@ pub(super) fn install(
         move |_| pop.popdown()
     ));
     tools.append(&prefs);
+    let shortcuts = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    bar.pack_end(&shortcuts);
     for (label, action, icon) in [
         ("Direct message…", "dm", "mail-message-new-symbolic"),
         ("Create private room…", "create", "list-add-symbolic"),
         ("Open or join room…", "join", "go-next-symbolic"),
     ] {
-        let b = gtk::Button::new();
+        let b = gtk::Button::builder()
+            .icon_name(icon)
+            .tooltip_text(label)
+            .action_name(format!("win.{action}"))
+            .build();
         b.add_css_class("flat");
-        b.set_action_name(Some(&format!("win.{action}")));
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        line.append(&gtk::Image::from_icon_name(icon));
-        line.append(&gtk::Label::new(Some(label)));
-        b.set_child(Some(&line));
-        tools.append(&b);
-        b.connect_clicked(glib::clone!(
-            #[weak]
-            pop,
-            move |_| pop.popdown()
-        ));
+        b.update_property(&[gtk::accessible::Property::Label(label)]);
+        shortcuts.append(&b);
     }
     tools.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     side.append(&bar);
@@ -290,13 +289,10 @@ pub(super) fn install(
                 .groups
                 .iter()
                 .map(|g| (g.name.as_str(), g.collapsed))
-                .chain(std::iter::once(("", false)))
+                .chain(std::iter::once(("", layout.ungrouped_collapsed)))
             {
-                labels.push(if group.is_empty() {
-                    "Ungrouped".into()
-                } else {
-                    format!("{} {group}", if collapsed { "▸" } else { "▾" })
-                });
+                let name = if group.is_empty() { "Ungrouped" } else { group };
+                labels.push(format!("{} {name}", if collapsed { "▸" } else { "▾" }));
                 mapped.push(Row::Header(group.into()));
                 if collapsed {
                     continue;
@@ -648,12 +644,10 @@ pub(super) fn install(
             let room = match rows.borrow().get(i as usize) {
                 Some(Row::Room(room)) => Some(room.clone()),
                 Some(Row::Header(name)) => {
-                    if let Some(group) = layout
-                        .borrow_mut()
-                        .groups
-                        .iter_mut()
-                        .find(|g| g.name == *name)
-                    {
+                    let mut layout = layout.borrow_mut();
+                    if name.is_empty() {
+                        layout.ungrouped_collapsed = !layout.ungrouped_collapsed;
+                    } else if let Some(group) = layout.groups.iter_mut().find(|g| g.name == *name) {
                         group.collapsed = !group.collapsed;
                     }
                     None
@@ -691,65 +685,6 @@ pub(super) fn install(
             }
         }
     ));
-    let move_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    move_row.append(
-        &gtk::Label::builder()
-            .label("Room order")
-            .hexpand(true)
-            .xalign(0.)
-            .build(),
-    );
-    tools.append(&move_row);
-    for (label, after) in [("Move room up", false), ("Move room down", true)] {
-        let button = gtk::Button::builder()
-            .icon_name(if after {
-                "go-down-symbolic"
-            } else {
-                "go-up-symbolic"
-            })
-            .tooltip_text(label)
-            .build();
-        button.add_css_class("flat");
-        button.set_widget_name(if after {
-            "room-move-down"
-        } else {
-            "room-move-up"
-        });
-        move_row.append(&button);
-        button.connect_clicked(glib::clone!(
-            #[strong]
-            rows,
-            #[strong]
-            selection,
-            #[strong]
-            layout,
-            #[strong]
-            state,
-            #[strong]
-            sort,
-            #[strong]
-            save,
-            move |_| {
-                let index = selection.selected() as usize;
-                let pair = {
-                    let rows = rows.borrow();
-                    index
-                        .checked_add_signed(if after { 1 } else { -1 })
-                        .and_then(|i| Some((rows.get(index)?.clone(), rows.get(i)?.clone())))
-                };
-                if let Some((Row::Room(room), Row::Room(target))) = pair {
-                    let mut data = layout.borrow_mut();
-                    if data.placement(&room).0 != data.placement(&target).0 {
-                        return;
-                    }
-                    data.move_relative(&state.borrow(), &room, &target, after);
-                    drop(data);
-                    sort.set_selected(0);
-                    save();
-                }
-            }
-        ));
-    }
     let dragging = Rc::new(RefCell::new(None::<Row>));
     factory.connect_setup(glib::clone!(
         #[strong]

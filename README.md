@@ -2,7 +2,7 @@
 
 Build and launch with `cargo run --locked`. Choose **Add account** on the welcome screen or open **Preferences** from the sidebar menu. Enter the homeserver URL and username, then sign in. **Remember session** stores the Matrix session and the key for its encrypted SQLite store and search index in Secret Service. Clear the checkbox for a temporary session. Additional sign-ins add accounts to the same sidebar.
 
-Use the **Rooms** menu to start a direct message, create a private encrypted room, or open a room ID, alias, or Matrix link. Choose the account that should act. The open/join picker lists joined rooms and searches the homeserver’s public directory. The DM picker suggests existing contacts and room members, and searches the user directory as you type. Select a result and confirm, or enter a Matrix address directly. Invitations appear as individual rooms in a group above the ordinary room list. Select one to accept or decline it. Open **Room details** to invite someone or leave the room.
+Use the three icons beside the sidebar menu to start a direct message, create a private encrypted room, or open a room ID, alias, or Matrix link. Choose the account that should act. The open/join picker lists joined rooms and searches the homeserver’s public directory. The DM picker suggests existing contacts and room members, and searches the user directory as you type. Select a result and confirm, or enter a Matrix address directly. Invitations appear as individual rooms in a group above the ordinary room list. Select one to accept or decline it. Open **Room details** to invite someone or leave the room.
 
 In **Room details → Notifications**, choose **Account default**, **All messages**, **Mentions only**, or **Mute** separately for each account and room. **Mark unread** keeps the room flagged while you continue to view it. **Jump to first unread** uses the read receipt from when you opened the room. When the server has no receipt, the client uses the unread count and loaded history.
 
@@ -20,9 +20,9 @@ In **Preferences → Appearance**, turn off **Show message bubbles** for a plain
 
 For LanguageTool Premium, open **Preferences → Composer → Grammar**, enable grammar checking, select **Use LanguageTool Premium**, enter your LanguageTool email and API key, then allow external draft checking. **Save to keyring** makes the credentials available after restart. **Forget credentials** removes them. Premium always uses LanguageTool’s official HTTPS endpoint. [LanguageTool API](https://languagetool.org/http-api/)
 
-Drop a room on the upper or lower half of another room to place it before or after that room. The sidebar menu also offers **Move room up** and **Move room down**. Moving a room this way selects manual ordering.
+Drop a room on the upper or lower half of another room to place it before or after that room. Dragging selects manual ordering. Click any group heading, including **Ungrouped**, to collapse or expand it.
 
-The composer supports Markdown headings, tables, lists, quotations, links and inline or fenced code. Use the ellipsis beside a message to reply or edit in the composer, react with an emoji, or delete your own message. Attachments have a highlighted card and a download button in both timeline styles. Under **Preferences → Composer**, choose whether sending jumps to the bottom and whether new messages always scroll a live chat. Historical views have compact controls in the room header for later messages and returning to live chat.
+The composer supports Markdown headings, tables, lists, quotations, links and inline or fenced code. Add a language after the opening triple backticks (for example, `rust` or `python`) for syntax highlighting. Unknown languages and blocks over 8 KiB use plain monospace. Use the ellipsis beside a message to reply or edit in the composer, react with an emoji, or delete your own message. Attachments have a highlighted card and a download button in both timeline styles. Under **Preferences → Composer**, choose whether sending jumps to the bottom and whether new messages always scroll a live chat. Historical views have compact controls in the room header for later messages and returning to live chat.
 
 See the conversation and thread in [light appearance](docs/chat-wide.png) or [dark appearance](docs/chat-dark.png), and the [Ctrl+K search palette](docs/search-dark.png).
 
@@ -36,7 +36,7 @@ For an interactive demo, run `./tests/run-demo.sh` from a graphical session. Use
 
 - `make test` runs formatting, all-target compilation, Clippy and unit tests.
 - `tests/run-local.sh` requires a display, uv, dbus-run-session and gnome-keyring-daemon. It creates disposable loopback Synapse accounts and a private keyring.
-- `make install PREFIX="$HOME/.local"` installs the release binary and desktop activation files. The prefix's bin directory must be on PATH.
+- `make install-user` installs the release binary and desktop activation files. Launch **Matrix (Development)** from GNOME Activities.
 - `packaging/flatpak.sh` builds a bundle under target using the GNOME 50 SDK and the Rust stable SDK extension for 25.08.
 - `cargo run --locked --example local_sync` probes an existing disposable loopback server. Set MATRIX_TEST_PORT, MATRIX_TEST_USER and MATRIX_TEST_PASSWORD. Optional MATRIX_TEST_ROOM, MATRIX_TEST_EVENT and MATRIX_TEST_QUERY exercise historical navigation and local search.
 

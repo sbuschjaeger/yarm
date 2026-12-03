@@ -58,6 +58,16 @@ pub fn new(
     show_threads: bool,
 ) -> (gtk::ListView, gio::ListStore) {
     let model = gio::ListStore::new::<glib::BoxedAnyObject>();
+    adw::StyleManager::default().connect_dark_notify(glib::clone!(
+        #[weak]
+        model,
+        move |_| {
+            let n = model.n_items();
+            if n > 0 {
+                model.items_changed(0, n, n);
+            }
+        }
+    ));
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(glib::clone!(
         #[strong]

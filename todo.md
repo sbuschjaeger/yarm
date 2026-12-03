@@ -56,6 +56,9 @@
 - [x] Install the native release, desktop launcher, icon and activation service under the user prefix. Verify desktop launch, Matrix notification targeting and GNOME Shell acceptance for the installed app ID.
 - [x] Move DM, create and join into tooltip-labeled sidebar icons. Render syntax colors for explicitly labeled Markdown fences using the installed GtkSourceView language definitions.
 
+- [x] Give browser SSO and password sign-in separate actions. Prompt newly signed-in accounts about recovery, expose account-specific sync and notification switches, and list verification devices in a scrollable picker.
+- [x] Create and reopen recovery through the GTK dialog on disposable Synapse. On a fresh device, recover with the saved key and decrypt a message sent before that device signed in. Run the full integration suite and verify a fresh-process restart.
+
 ## Remaining verification
 
 - [ ] Verify a paid LanguageTool response with a valid Premium API account. The request-contract and credential-storage tests use synthetic credentials.

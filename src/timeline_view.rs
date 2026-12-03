@@ -16,6 +16,15 @@ struct Row {
     room: Room,
 }
 #[cfg(test)]
+pub(super) fn has_body(object: &glib::BoxedAnyObject, body: &str) -> bool {
+    object
+        .borrow::<Row>()
+        .item
+        .as_event()
+        .and_then(|e| e.content().as_message())
+        .is_some_and(|m| m.body() == body)
+}
+#[cfg(test)]
 pub(super) fn mentions_user(object: &glib::BoxedAnyObject, id: &str) -> bool {
     object
         .borrow::<Row>()

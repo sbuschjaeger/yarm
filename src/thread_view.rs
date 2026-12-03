@@ -396,7 +396,9 @@ impl ThreadView {
                         }
                         view.status.set_text("");
                     }
-                    Update::Status(message) => view.status.set_text(&message),
+                    Update::Status(message) | Update::TimelineError(_, message) => {
+                        view.status.set_text(&message)
+                    }
                     _ => {}
                 }
             }

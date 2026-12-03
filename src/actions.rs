@@ -130,7 +130,9 @@ pub fn render(
         .as_message()
         .map(|m| m.body())
         .unwrap_or_else(|| {
-            if event.content().is_redacted() {
+            if event.content().is_unable_to_decrypt() {
+                "Encrypted message · Waiting for a room key. Restore your recovery key in Preferences → Accounts."
+            } else if event.content().is_redacted() {
                 "[Deleted]"
             } else {
                 "[Room event]"

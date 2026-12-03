@@ -31,6 +31,7 @@ pub enum Update {
         Arc<Timeline>,
         Vec<Arc<matrix_sdk_ui::timeline::TimelineItem>>,
     ),
+    TimelineError(u64, String),
     Status(String),
 }
 
@@ -266,6 +267,7 @@ pub async fn watch(room: Room, generation: u64, target: Option<Focus>, mut outpu
             ))
             .await;
     }
+    let live = target.is_none();
     let builder = room.timeline_builder();
     let builder = match target {
         Some(Focus::Thread(thread_id)) => builder.with_focus(TimelineFocus::Thread { thread_id }),
@@ -281,11 +283,19 @@ pub async fn watch(room: Room, generation: u64, target: Option<Focus>, mut outpu
     let timeline = match builder.build().await {
         Ok(t) => Arc::new(t),
         Err(e) => {
-            let _ = output.send(Update::Status(e.to_string())).await;
+            let _ = output
+                .send(Update::TimelineError(generation, e.to_string()))
+                .await;
             return;
         }
     };
-    watch_timeline(timeline, generation, thread, output).await;
+    let needs_history = live
+        && !timeline.items().await.iter().any(|i| {
+            i.as_event().is_some_and(|e| {
+                e.content().as_message().is_some() || e.content().is_unable_to_decrypt()
+            })
+        });
+    watch_timeline(timeline, generation, thread || needs_history, output).await;
 }
 
 pub async fn watch_timeline(
@@ -303,7 +313,9 @@ pub async fn watch_timeline(
         let mut out = output.clone();
         fetches.spawn(async move {
             if let Err(e) = t.paginate_backwards(40).await {
-                let _ = out.send(Update::Status(e.to_string())).await;
+                let _ = out
+                    .send(Update::TimelineError(generation, e.to_string()))
+                    .await;
             }
         });
     }

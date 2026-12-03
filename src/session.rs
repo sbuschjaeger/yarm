@@ -128,6 +128,10 @@ fn secret_store(id: Uuid, credential: &Credential) -> Result<(), Failure> {
 
 fn client_builder() -> matrix_sdk::ClientBuilder {
     Client::builder()
+        .with_encryption_settings(matrix_sdk::encryption::EncryptionSettings {
+            backup_download_strategy: matrix_sdk::encryption::BackupDownloadStrategy::OneShot,
+            ..Default::default()
+        })
         .with_threading_support(matrix_sdk::ThreadingSupport::Enabled {
             with_subscriptions: false,
         })
@@ -473,6 +477,61 @@ mod tests {
             .bootstrap_cross_signing_if_needed(None)
             .await?;
         let recovery = first.encryption().recovery().enable().await?;
+        let historical = room
+            .send(RoomMessageEventContent::text_plain(
+                "Before recovery sign-in",
+            ))
+            .await?
+            .response
+            .event_id;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            first.encryption().backups().wait_for_steady_state().await
+        })
+        .await??;
+        let fresh = login(
+            server.clone(),
+            user.clone(),
+            pass.clone(),
+            false,
+            false,
+            None,
+        )
+        .await?;
+        fresh.client.sync_once(SyncSettings::default()).await?;
+        let old_room = fresh
+            .client
+            .get_room(&room_id)
+            .ok_or("Missing historical room")?;
+        let old_timeline = old_room.timeline().await?;
+        old_timeline.paginate_backwards(40).await?;
+        fresh
+            .client
+            .encryption()
+            .recovery()
+            .recover(&recovery)
+            .await?;
+        tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                if old_timeline
+                    .items()
+                    .await
+                    .iter()
+                    .filter_map(|i| i.as_event())
+                    .any(|e| {
+                        e.event_id() == Some(&historical)
+                            && e.content()
+                                .as_message()
+                                .is_some_and(|m| m.body() == "Before recovery sign-in")
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .map_err(|_| "New device did not decrypt backed-up history")?;
+        fresh.remove().await?;
         let second = login(server, user, pass, false, false, None).await?;
         second.client.sync_once(SyncSettings::default()).await?;
         let sync2 = tokio::spawn({

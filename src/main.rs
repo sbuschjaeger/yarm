@@ -133,7 +133,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     prefs_body.append(&pref_pages);
     let login = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let server = gtk::Entry::builder()
-        .placeholder_text("Homeserver URL")
+        .placeholder_text("https://matrix.example.org")
         .build();
     let user = gtk::Entry::builder().placeholder_text("Username").build();
     let password = gtk::PasswordEntry::builder()
@@ -141,19 +141,36 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         .build();
     let remember = gtk::CheckButton::with_label("Remember session");
     remember.set_active(true);
-    let sign = gtk::Button::with_label("Sign in");
+    let sign = gtk::Button::with_label("Sign in with password");
     server.set_widget_name("homeserver");
     user.set_widget_name("username");
     password.set_widget_name("password");
     sign.set_widget_name("sign-in");
     remember.set_widget_name("remember-session");
+    login.set_margin_top(10);
+    let server_label = gtk::Label::builder()
+        .label("Homeserver")
+        .xalign(0.)
+        .css_classes(["caption-heading"])
+        .build();
+    login.append(&server_label);
     login.append(&server);
+    let browser = gtk::Button::with_label("Sign in with browser (SSO)");
+    browser.add_css_class("suggested-action");
+    browser.set_widget_name("sso-sign-in");
+    login.append(&browser);
+    login.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    login.append(
+        &gtk::Label::builder()
+            .label("Password sign-in")
+            .xalign(0.)
+            .css_classes(["caption-heading"])
+            .build(),
+    );
     login.append(&user);
     login.append(&password);
-    let browser = gtk::CheckButton::with_label("Browser login");
-    login.append(&browser);
-    login.append(&remember);
     login.append(&sign);
+    login.append(&remember);
     let find = gtk::Button::builder()
         .icon_name("system-search-symbolic")
         .tooltip_text("Find rooms and messages (Ctrl+K)")
@@ -267,7 +284,29 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     onboarding.set_halign(gtk::Align::Center);
     welcome.set_child(Some(&onboarding));
     content_stack.add_named(&welcome, Some("welcome"));
-    content_stack.add_named(&scroll, Some("room"));
+    let room_view = gtk::Overlay::new();
+    room_view.set_child(Some(&scroll));
+    let empty_timeline = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    let empty_label = gtk::Label::builder()
+        .label("Loading messages…")
+        .wrap(true)
+        .max_width_chars(44)
+        .build();
+    let retry_history = gtk::Button::with_label("Reload history");
+    empty_timeline.append(&empty_label);
+    empty_timeline.append(&retry_history);
+    room_view.add_overlay(&empty_timeline);
+    content_stack.add_named(&room_view, Some("room"));
+    let locked = adw::Banner::builder()
+        .title("Some messages are waiting for encryption keys")
+        .button_label("Unlock history")
+        .build();
+    conversation.append(&locked);
     content_stack.set_vexpand(true);
     conversation.append(&content_stack);
     let buffer = sourceview5::Buffer::new(None);
@@ -447,78 +486,97 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     pane.set_content(Some(&thread_size));
     root.append(&adaptive);
     adaptive.set_vexpand(true);
-    settings.append(&status);
     status.set_wrap(true);
     let cancel_login = Rc::new(RefCell::new(None::<tokio::sync::oneshot::Sender<()>>));
-    sign.connect_clicked(glib::clone!(
-        #[strong]
-        runtime,
-        #[strong]
-        tx,
-        #[strong]
-        status,
-        move |button| {
-            if let Some(cancel) = cancel_login.borrow_mut().take() {
-                let _ = cancel.send(());
-                button.set_sensitive(false);
-                return;
-            }
-            let receiver = browser.is_active().then(|| {
-                let (sender, receiver) = tokio::sync::oneshot::channel();
-                *cancel_login.borrow_mut() = Some(sender);
-                receiver
-            });
-            let (url, name, pass) = (
-                server.text().to_string(),
-                user.text().to_string(),
-                password.text().to_string(),
-            );
-            let task = runtime.spawn(session::login(
-                url,
-                name,
-                pass,
-                remember.is_active(),
-                browser.is_active(),
-                receiver,
-            ));
-            password.set_text("");
-            button.set_sensitive(browser.is_active());
-            if browser.is_active() {
-                button.set_label("Cancel sign-in");
-            }
-            status.set_text("Signing in…");
-            glib::spawn_future_local(glib::clone!(
-                #[strong]
-                tx,
-                #[strong]
-                status,
-                #[strong]
-                button,
-                #[strong]
-                cancel_login,
-                async move {
-                    let result = task.await;
-                    cancel_login.borrow_mut().take();
-                    button.set_label("Sign in");
-                    match result {
-                        Ok(Ok(client)) => {
-                            status.set_text("Synchronizing…");
-                            let mut tx = tx;
-                            let _ = tx
-                                .send(Update::Account {
-                                    account: client,
-                                    restored: false,
-                                })
-                                .await;
-                        }
-                        Ok(Err(e)) => status.set_text(&e.to_string()),
-                        Err(e) => status.set_text(&e.to_string()),
-                    }
-                    button.set_sensitive(true);
+    for (button, sso) in [(&sign, false), (&browser, true)] {
+        button.connect_clicked(glib::clone!(
+            #[strong]
+            runtime,
+            #[strong]
+            tx,
+            #[strong]
+            status,
+            #[strong]
+            sign,
+            #[strong]
+            browser,
+            #[strong]
+            cancel_login,
+            #[strong]
+            user,
+            #[strong]
+            password,
+            #[strong]
+            server,
+            #[strong]
+            remember,
+            move |button| {
+                if let Some(cancel) = cancel_login.borrow_mut().take() {
+                    let _ = cancel.send(());
+                    button.set_sensitive(false);
+                    return;
                 }
-            ));
-        }
-    ));
+                let receiver = sso.then(|| {
+                    let (sender, receiver) = tokio::sync::oneshot::channel();
+                    *cancel_login.borrow_mut() = Some(sender);
+                    receiver
+                });
+                let (url, name, pass) = (
+                    server.text().to_string(),
+                    user.text().to_string(),
+                    password.text().to_string(),
+                );
+                let task = runtime.spawn(session::login(
+                    url,
+                    name,
+                    pass,
+                    remember.is_active(),
+                    sso,
+                    receiver,
+                ));
+                password.set_text("");
+                sign.set_sensitive(false);
+                browser.set_sensitive(sso);
+                if sso {
+                    button.set_label("Cancel sign-in");
+                }
+                status.set_text("Signing in…");
+                glib::spawn_future_local(glib::clone!(
+                    #[strong]
+                    tx,
+                    #[strong]
+                    status,
+                    #[strong]
+                    browser,
+                    #[strong]
+                    sign,
+                    #[strong]
+                    cancel_login,
+                    async move {
+                        let result = task.await;
+                        cancel_login.borrow_mut().take();
+                        browser.set_label("Sign in with browser (SSO)");
+                        match result {
+                            Ok(Ok(client)) => {
+                                status.set_text("Synchronizing…");
+                                let mut tx = tx;
+                                let _ = tx
+                                    .send(Update::Account {
+                                        account: client,
+                                        restored: false,
+                                    })
+                                    .await;
+                            }
+                            Ok(Err(e)) => status.set_text(&e.to_string()),
+                            Err(e) => status.set_text(&e.to_string()),
+                        }
+                        sign.set_sensitive(true);
+                        browser.set_sensitive(true);
+                    }
+                ));
+            }
+        ));
+    }
     let loading_older = Rc::new(std::cell::Cell::new(false));
     scroll.connect_edge_reached(glib::clone!(
         #[strong]
@@ -781,6 +839,12 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         room_avatar,
         #[strong]
         placeholder,
+        #[strong]
+        locked,
+        #[strong]
+        empty_timeline,
+        #[strong]
+        empty_label,
         move |room: Room, target: Option<backend::Focus>| {
             if let Some(backend::Focus::Thread(root)) = target {
                 thread.open(room, root, &state.borrow().events);
@@ -822,6 +886,9 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             }
             let account = room.client().user_id().unwrap().to_string();
             content_stack.set_visible_child_name("room");
+            locked.set_revealed(false);
+            empty_label.set_text("Loading messages…");
+            empty_timeline.set_visible(true);
             compose_row.set_visible(true);
             composer.grab_focus();
             let title = backend::room_name(&room);
@@ -921,6 +988,33 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                 });
             }
             s.watch = Some(runtime.spawn(backend::watch(room, s.generation, target, tx.clone())));
+        }
+    ));
+    retry_history.connect_clicked(glib::clone!(
+        #[strong]
+        state,
+        #[strong]
+        open,
+        move |_| {
+            let selection = state.borrow().selected.clone();
+            let focus = state.borrow().view_focus.clone();
+            if let Some((_, room)) = selection {
+                open(room, focus);
+            }
+        }
+    ));
+    locked.connect_button_clicked(glib::clone!(
+        #[strong]
+        state,
+        #[strong]
+        runtime,
+        move |banner| {
+            let client = state.borrow().selected.as_ref().map(|(_, r)| r.client());
+            if let Some(c) = client
+                && let Some(parent) = banner.root().and_downcast::<gtk::Window>()
+            {
+                accounts::recovery_prompt(&parent, c, runtime.clone());
+            }
         }
     ));
     chats.connect(&open);
@@ -1152,11 +1246,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     window.add_action(&prefs_action);
 
     let account_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    let account_expander = gtk::Expander::builder()
-        .label("Account settings")
-        .child(&account_box)
-        .build();
-    settings.append(&account_expander);
+    settings.append(&account_box);
     let refresh_accounts = accounts::install(
         &account_box,
         state.clone(),
@@ -1164,6 +1254,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         tx.clone(),
         &status,
     );
+    settings.append(&status);
     let notify = desktop::install(
         &window,
         &desktop_options,
@@ -1297,6 +1388,13 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         account.client.clone(),
                         tx.clone(),
                     ));
+                    if !restored {
+                        accounts::recovery_prompt(
+                            &verification_window,
+                            account.client.clone(),
+                            runtime.clone(),
+                        );
+                    }
                     s.accounts.insert(name.clone(), (account, task));
                     if !paused {
                         s.rooms.insert(name.clone(), rooms.clone());
@@ -1375,6 +1473,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     }
                     drop(s);
                     (sidebar.refresh)();
+                    refresh_accounts();
                     if paused {
                         chats.remove_account(&name);
                     }
@@ -1451,6 +1550,18 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         "{account} {}",
                         if online { "connected" } else { "offline" }
                     ));
+                }
+                Update::TimelineError(g, detail) => {
+                    let s = state.borrow();
+                    if s.generation == g {
+                        let message = format!("Could not load room history: {detail}");
+                        if s.events.is_empty() {
+                            empty_label.set_text(&message);
+                            empty_timeline.set_visible(true);
+                        } else {
+                            toast.add_toast(adw::Toast::new(&message));
+                        }
+                    }
                 }
                 Update::Status(msg) => {
                     status.set_text(&msg);
@@ -1554,6 +1665,16 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     if let Some((_, room)) = &s.selected {
                         thread.prepare(room, &lines);
                     }
+                    empty_timeline.set_visible(lines.is_empty());
+                    if first && lines.is_empty() {
+                        empty_label.set_text("No messages loaded in this room");
+                    }
+                    locked.set_revealed(
+                        lines
+                            .iter()
+                            .filter_map(|i| i.as_event())
+                            .any(|e| e.content().is_unable_to_decrypt()),
+                    );
                     s.events = lines;
                 }
                 Update::Timeline(..) => {}

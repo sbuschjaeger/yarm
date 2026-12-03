@@ -170,6 +170,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
             .to_variant();
         gtk::prelude::ActionGroupExt::activate_action(&app, "open-event", Some(&target));
     }
+    assert!(get("sso-sign-in").is::<gtk::Button>());
     let sync_start = Instant::now();
     get("sign-in")
         .downcast::<gtk::Button>()
@@ -187,6 +188,48 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         })
     };
     wait(|| row_for("@probe:localhost").is_some())?;
+    if env::var_os("MATRIX_TEST_RECOVERY_SETUP").is_some() {
+        let create = get("setup-recovery").downcast::<gtk::Button>().unwrap();
+        wait(|| create.is_mapped())?;
+        create.emit_clicked();
+        let key = get("history-recovery-key")
+            .downcast::<gtk::PasswordEntry>()
+            .unwrap();
+        wait(|| !key.text().is_empty() && !key.is_editable())?;
+        let saved_key = key.text();
+        get("recovery-later")
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        gtk::prelude::WidgetExt::activate_action(&win, "win.preferences", None)?;
+        get("account-recovery")
+            .downcast::<adw::ActionRow>()
+            .unwrap()
+            .activate();
+        let key = get("history-recovery-key")
+            .downcast::<gtk::PasswordEntry>()
+            .unwrap();
+        key.set_text(&saved_key);
+        get("unlock-history")
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        let done = get("recovery-later").downcast::<gtk::Button>().unwrap();
+        wait(|| done.label().as_deref() == Some("Done"))?;
+        done.emit_clicked();
+        return Ok(());
+    }
+    get("recovery-later")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    let alerts = get("account-notifications")
+        .downcast::<adw::SwitchRow>()
+        .unwrap();
+    assert!(alerts.is_active());
+    alerts.set_active(false);
+    assert!(!alerts.is_active());
+    alerts.set_active(true);
     eprintln!(
         "Initial login to room list {:.1} ms",
         sync_start.elapsed().as_secs_f64() * 1000.
@@ -428,6 +471,10 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         .unwrap()
         .emit_clicked();
     wait(|| row_for("@peer:localhost").is_some())?;
+    get("recovery-later")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
     rooms.emit_by_name::<()>("activate", &[&row_for("@peer:localhost").unwrap()]);
     assert_eq!(buffer.char_count(), 0);
     let tabs = get("chat-tabs");
@@ -1282,7 +1329,17 @@ fn exercise_long_message(
             buffer.char_count()
         )
     })?;
-    list.emit_by_name::<()>("activate", &[&last]);
+    let edited_row = || {
+        let model = list.model()?;
+        (0..model.n_items()).find(|&index| {
+            model
+                .item(index)
+                .and_downcast::<glib::BoxedAnyObject>()
+                .is_some_and(|object| timeline_view::has_body(&object, "Edited inline"))
+        })
+    };
+    wait(|| edited_row().is_some())?;
+    list.emit_by_name::<()>("activate", &[&edited_row().unwrap()]);
     eprintln!("Checking emoji reaction");
     get("message-react")
         .downcast::<gtk::Button>()

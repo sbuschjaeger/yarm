@@ -1,10 +1,13 @@
+mod recovery;
 use crate::{
     State,
     backend::{self, Update},
 };
+use adw::prelude::*;
 use futures_channel::mpsc::Sender;
 use futures_util::SinkExt;
-use gtk::{glib, prelude::*};
+use gtk::glib;
+pub(super) use recovery::recovery_prompt;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use tokio::runtime::Runtime;
 
@@ -17,6 +20,13 @@ pub(super) fn install(
 ) -> Rc<dyn Fn()> {
     let model = gtk::StringList::new(&[]);
     let selector = gtk::DropDown::new(Some(model.clone()), None::<gtk::Expression>);
+    selector.set_widget_name("active-account");
+    let heading = gtk::Label::builder()
+        .label("Signed-in account")
+        .xalign(0.)
+        .css_classes(["heading"])
+        .build();
+    host.append(&heading);
     host.append(&selector);
     let selected = Rc::new(glib::clone!(
         #[strong]
@@ -36,120 +46,149 @@ pub(super) fn install(
                 .map(|(a, _)| a.clone())
         }
     ));
-    let toggle = gtk::Button::with_label("Pause / resume sync");
-    host.append(&toggle);
-    toggle.connect_clicked(glib::clone!(
+    let connectivity = adw::PreferencesGroup::builder()
+        .title("Account activity")
+        .build();
+    let sync = adw::SwitchRow::builder().title("Sync this account").subtitle("Receive new messages and room updates. Turning this off hides this account’s rooms until you turn it back on.").build();
+    sync.set_widget_name("account-sync");
+    let notices = adw::SwitchRow::builder().title("Desktop notifications").subtitle("Show alerts from this account while it is syncing. Room notification settings still apply.").build();
+    notices.set_widget_name("account-notifications");
+    connectivity.add(&sync);
+    connectivity.add(&notices);
+    host.append(&connectivity);
+    let security = adw::PreferencesGroup::builder()
+        .title("Encryption and recovery")
+        .build();
+    let restore = adw::ActionRow::builder()
+        .title("Message history")
+        .subtitle("Restore an existing recovery key or set up recovery for this account.")
+        .activatable(true)
+        .build();
+    restore.set_widget_name("account-recovery");
+    restore.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+    security.add(&restore);
+    host.append(&security);
+    let verify = gtk::Button::builder()
+        .label("Choose device…")
+        .valign(gtk::Align::Center)
+        .build();
+    let devices = adw::ActionRow::builder()
+        .title("Verify this device")
+        .subtitle("Compare three numbers with another signed-in device you trust.")
+        .build();
+    devices.add_suffix(&verify);
+    security.add(&devices);
+    let updating = Rc::new(std::cell::Cell::new(false));
+    let render = Rc::new(glib::clone!(
+        #[strong]
+        state,
         #[strong]
         selected,
         #[strong]
-        state,
+        updating,
+        #[strong]
+        sync,
+        #[strong]
+        notices,
+        #[strong]
+        connectivity,
+        #[strong]
+        security,
+        move || {
+            let account = selected();
+            connectivity.set_visible(account.is_some());
+            security.set_visible(account.is_some());
+            updating.set(true);
+            if let Some(a) = account {
+                let s = state.borrow();
+                sync.set_active(
+                    s.accounts
+                        .get(&a.name())
+                        .is_some_and(|(_, job)| job.is_some()),
+                );
+                notices.set_active(!s.silenced.contains(&a.name()));
+            }
+            updating.set(false);
+        }
+    ));
+    selector.connect_selected_notify(glib::clone!(
+        #[strong]
+        render,
+        move |_| render()
+    ));
+    sync.connect_active_notify(glib::clone!(
+        #[strong]
+        selected,
         #[strong]
         tx,
         #[strong]
         runtime,
-        move |_| {
+        #[strong]
+        status,
+        #[strong]
+        updating,
+        #[strong]
+        render,
+        move |row| {
+            if updating.get() {
+                return;
+            }
             let Some(account) = selected() else { return };
-            let name = account.name();
-            let pause = state
-                .borrow()
-                .accounts
-                .get(&name)
-                .is_some_and(|(_, t)| t.is_some());
+            let pause = !row.is_active();
+            if let Err(e) = account.set_flag("paused", pause) {
+                status.set_text(&e.to_string());
+                render();
+                return;
+            }
             let mut tx = tx.clone();
+            let name = account.name();
             runtime.spawn(async move {
-                let result = account.set_flag("paused", pause);
-                let update = match result {
-                    Ok(()) => Update::Paused(name, pause),
-                    Err(e) => Update::Status(e.to_string()),
-                };
-                let _ = tx.send(update).await;
+                let _ = tx.send(Update::Paused(name, pause)).await;
             });
         }
     ));
-    let notices = gtk::Button::with_label("Toggle account notifications");
-    host.append(&notices);
-    notices.connect_clicked(glib::clone!(
+    notices.connect_active_notify(glib::clone!(
         #[strong]
         selected,
+        #[strong]
+        updating,
         #[strong]
         state,
         #[strong]
         status,
-        move |_| {
+        #[strong]
+        render,
+        move |row| {
+            if updating.get() {
+                return;
+            }
             let Some(account) = selected() else { return };
-            let name = account.name();
-            let mute = !state.borrow().silenced.contains(&name);
+            let mute = !row.is_active();
             if let Err(e) = account.set_flag("notifications-muted", mute) {
                 status.set_text(&e.to_string());
+                render();
                 return;
             }
             if mute {
-                state.borrow_mut().silenced.insert(name);
-                status.set_text("Account notifications muted");
+                state.borrow_mut().silenced.insert(account.name());
             } else {
-                state.borrow_mut().silenced.remove(&name);
-                status.set_text("Account notifications enabled");
+                state.borrow_mut().silenced.remove(&account.name());
             }
         }
     ));
-    let key = gtk::PasswordEntry::builder()
-        .placeholder_text("Recovery key")
-        .build();
-    host.append(&key);
-    for (label, enable) in [("Recover keys", false), ("Enable recovery", true)] {
-        let button = gtk::Button::with_label(label);
-        host.append(&button);
-        button.connect_clicked(glib::clone!(
-            #[strong]
-            runtime,
-            #[strong]
-            key,
-            #[strong]
-            selected,
-            #[strong]
-            status,
-            move |_| {
-                let Some(account) = selected() else { return };
-                let secret = key.text().to_string();
-                key.set_text("");
-                if !enable && secret.trim().is_empty() {
-                    status.set_text("Enter the recovery key");
-                    return;
-                }
-                let task = runtime.spawn(async move {
-                    let recovery = account.client.encryption().recovery();
-                    if enable {
-                        Ok(Some(recovery.enable().await?))
-                    } else {
-                        recovery.recover(&secret).await?;
-                        Ok(None)
-                    }
-                });
-                glib::spawn_future_local(glib::clone!(
-                    #[strong]
-                    status,
-                    #[strong]
-                    key,
-                    async move {
-                        let result: Result<Result<Option<String>, backend::Failure>, _> =
-                            task.await;
-                        match result {
-                            Ok(Ok(Some(secret))) => {
-                                key.set_text(&secret);
-                                key.set_show_peek_icon(true);
-                                status.set_text("Save your recovery key from the recovery field");
-                            }
-                            Ok(Ok(None)) => status.set_text("Keys recovered"),
-                            Ok(Err(e)) => status.set_text(&e.to_string()),
-                            Err(e) => status.set_text(&e.to_string()),
-                        }
-                    }
-                ));
+    restore.connect_activated(glib::clone!(
+        #[strong]
+        selected,
+        #[strong]
+        runtime,
+        move |row| {
+            if let Some(account) = selected()
+                && let Some(parent) = row.root().and_downcast::<gtk::Window>()
+            {
+                recovery_prompt(&parent, account.client, runtime.clone());
             }
-        ));
-    }
-    let verify = gtk::Button::with_label("Devices and verification…");
-    host.append(&verify);
+        }
+    ));
     verify.connect_clicked(glib::clone!(
         #[strong]
         selected,
@@ -196,38 +235,65 @@ pub(super) fn install(
                         status.set_text("No other devices are available");
                         return;
                     }
-                    let mut labels = vec!["Cancel".to_owned()];
-                    for device in &devices {
-                        labels.push(format!(
-                            "{} · {} · {}",
-                            device.display_name().unwrap_or("Device"),
-                            device.device_id(),
-                            if device.is_verified() {
-                                "verified"
-                            } else {
-                                "unverified"
+                    let dialog = gtk::Window::builder()
+                        .title("Verify with another device")
+                        .modal(true)
+                        .default_width(420)
+                        .default_height(320)
+                        .build();
+                    dialog.set_transient_for(window.as_ref());
+                    let list = gtk::ListBox::new();
+                    list.add_css_class("boxed-list");
+                    list.set_selection_mode(gtk::SelectionMode::None);
+                    for device in devices {
+                        let row = adw::ActionRow::builder()
+                            .title(glib::markup_escape_text(
+                                device.display_name().unwrap_or("Device"),
+                            ))
+                            .subtitle(glib::markup_escape_text(&format!(
+                                "{} · {}",
+                                device.device_id(),
+                                if device.is_verified() {
+                                    "Verified"
+                                } else {
+                                    "Unverified"
+                                }
+                            )))
+                            .activatable(true)
+                            .build();
+                        row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+                        row.connect_activated(glib::clone!(
+                            #[weak]
+                            dialog,
+                            #[strong]
+                            tx,
+                            #[strong]
+                            runtime,
+                            move |_| {
+                                dialog.close();
+                                let device = device.clone();
+                                let mut tx = tx.clone();
+                                runtime.spawn(async move {
+                                    let update = match device.request_verification().await {
+                                        Ok(req) => Update::Verification(req),
+                                        Err(e) => Update::Status(e.to_string()),
+                                    };
+                                    let _ = tx.send(update).await;
+                                });
                             }
                         ));
+                        list.append(&row);
                     }
-                    let dialog = gtk::AlertDialog::builder()
-                        .message("Choose a device to verify")
-                        .buttons(labels.iter().map(String::as_str).collect::<Vec<_>>())
-                        .cancel_button(0)
-                        .default_button(0)
-                        .build();
-                    if let Ok(choice) = dialog.choose_future(window.as_ref()).await
-                        && choice > 0
-                        && let Some(device) = devices.into_iter().nth(choice as usize - 1)
-                    {
-                        let mut tx = tx;
-                        runtime.spawn(async move {
-                            let update = match device.request_verification().await {
-                                Ok(req) => Update::Verification(req),
-                                Err(e) => Update::Status(e.to_string()),
-                            };
-                            let _ = tx.send(update).await;
-                        });
-                    }
+                    dialog.set_child(Some(
+                        &gtk::ScrolledWindow::builder()
+                            .child(&list)
+                            .margin_top(12)
+                            .margin_bottom(12)
+                            .margin_start(12)
+                            .margin_end(12)
+                            .build(),
+                    ));
+                    dialog.present();
                 }
             ));
         }
@@ -288,9 +354,22 @@ pub(super) fn install(
             ));
         }
     ));
-    Rc::new(move || {
-        let s = state.borrow();
-        let names = s.accounts.keys().map(String::as_str).collect::<Vec<_>>();
+    let refresh = Rc::new(move || {
+        let previous = selector
+            .selected_item()
+            .and_downcast::<gtk::StringObject>()
+            .map(|s| s.string());
+        let names = state.borrow().accounts.keys().cloned().collect::<Vec<_>>();
+        let names = names.iter().map(String::as_str).collect::<Vec<_>>();
         model.splice(0, model.n_items(), &names);
-    })
+        if let Some(i) = names.iter().position(|&n| previous.as_deref() == Some(n)) {
+            selector.set_selected(i as u32);
+        }
+        heading.set_visible(!names.is_empty());
+        selector.set_visible(!names.is_empty());
+        logout.set_visible(!names.is_empty());
+        render();
+    });
+    refresh();
+    refresh
 }

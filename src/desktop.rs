@@ -38,7 +38,11 @@ pub(super) fn install(
 ) -> Notify {
     let app = window.application().unwrap();
     let row = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    let background = gtk::CheckButton::with_label("Keep syncing after close");
+    let background = gtk::CheckButton::with_label(if flatpak {
+        "Keep syncing after close"
+    } else {
+        "Minimize to the taskbar and keep syncing on close"
+    });
     background.set_widget_name("background-toggle");
     let autostart = gtk::CheckButton::with_label("Start at login");
     autostart.set_widget_name("autostart-toggle");
@@ -187,9 +191,13 @@ pub(super) fn install(
                     .values()
                     .any(|(_, task)| task.is_some())
             {
-                *hold.borrow_mut() = Some(app.hold());
-                win.set_visible(false);
-                gtk::prelude::WidgetExt::unrealize(win);
+                if flatpak {
+                    *hold.borrow_mut() = Some(app.hold());
+                    win.set_visible(false);
+                    gtk::prelude::WidgetExt::unrealize(win);
+                } else {
+                    win.minimize();
+                }
                 glib::Propagation::Stop
             } else {
                 app.quit();

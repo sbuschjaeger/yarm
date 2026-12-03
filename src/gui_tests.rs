@@ -407,21 +407,26 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         .downcast::<gtk::CheckButton>()
         .unwrap();
     bg.set_active(true);
+    win.present();
+    wait(|| win.is_active())?;
     win.close();
-    wait(|| !win.is_visible())?;
-    eprintln!("Background {}", pss()?);
-    let mut last = Instant::now();
+    wait(|| !win.is_active())?;
+    assert!(win.is_visible() && win.is_mapped());
+    eprintln!("Minimized {}", pss()?);
     let mut warm = Vec::new();
     for _ in 0..8 {
+        let start = Instant::now();
+        win.unminimize();
         win.present();
-        wait(|| win.is_mapped())?;
-        warm.push(last.elapsed().as_secs_f64() * 1000.);
+        wait(|| win.is_active())?;
+        warm.push(start.elapsed().as_secs_f64() * 1000.);
         win.close();
-        wait(|| !win.is_visible())?;
-        last = Instant::now();
+        wait(|| !win.is_active())?;
+        assert!(win.is_visible() && win.is_mapped());
     }
+    win.unminimize();
     win.present();
-    wait(|| win.is_mapped())?;
+    wait(|| win.is_active())?;
     bg.set_active(false);
     eprintln!("Warm window milliseconds {warm:?}");
     if scale == 1 {

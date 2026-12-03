@@ -57,13 +57,19 @@ struct State {
 }
 
 fn main() -> glib::ExitCode {
+    glib::set_prgname(Some("org.example.MatrixNativeDev"));
     let runtime = Arc::new(Runtime::new().expect("Tokio runtime"));
     let app = gtk::Application::builder()
         .application_id("org.example.MatrixNativeDev")
         .build();
     app.connect_startup(move |app| build(app, runtime.clone()));
     app.connect_activate(|app| {
-        if let Some(window) = app.windows().first() {
+        if let Some(window) = app
+            .windows()
+            .into_iter()
+            .find(|w| w.is::<gtk::ApplicationWindow>())
+        {
+            window.unminimize();
             window.present();
         }
     });

@@ -7,3 +7,9 @@ Icon=org.example.MatrixNativeDev
 Categories=Network;InstantMessaging;
 StartupNotify=true
 X-GNOME-UsesNotifications=true
+StartupWMClass=org.example.MatrixNativeDev
+Actions=quit;
+
+[Desktop Action quit]
+Name=Quit Matrix
+Exec=gapplication action org.example.MatrixNativeDev quit

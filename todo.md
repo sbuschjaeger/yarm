@@ -59,6 +59,8 @@
 - [x] Give browser SSO and password sign-in separate actions. Prompt newly signed-in accounts about recovery, expose account-specific sync and notification switches, and list verification devices in a scrollable picker.
 - [x] Create and reopen recovery through the GTK dialog on disposable Synapse. On a fresh device, recover with the saved key and decrypt a message sent before that device signed in. Run the full integration suite and verify a fresh-process restart.
 
+- [x] Give the native client a GNOME taskbar entry while syncing after close. Match the window to the installed desktop icon, keep its window mapped while minimized, and expose Quit Matrix as a desktop action. Verify repeated minimize and restore under Mutter.
+
 ## Remaining verification
 
 - [ ] Verify a paid LanguageTool response with a valid Premium API account. The request-contract and credential-storage tests use synthetic credentials.

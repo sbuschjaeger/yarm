@@ -5,6 +5,7 @@ use crate::{
     search::Open,
 };
 use gtk::{glib, prelude::*};
+mod directory;
 use matrix_sdk::{
     Client, Room,
     ruma::{
@@ -115,6 +116,7 @@ struct Controls {
     chats: Chats,
     runtime: Arc<Runtime>,
     window: glib::WeakRef<gtk::ApplicationWindow>,
+    overlay: glib::WeakRef<gtk::Overlay>,
 }
 impl Controls {
     fn show(&self, kind: &'static str, initial: &str, source: Option<&str>) {
@@ -129,6 +131,9 @@ impl Controls {
             .values()
             .map(|(a, _)| a.client.clone())
             .filter(|c| {
+                if kind == "invitations" && !initial.is_empty() {
+                    return source == c.user_id().map(|u| u.as_str());
+                }
                 !fixed
                     || current
                         .as_ref()
@@ -172,7 +177,80 @@ impl Controls {
         body.set_margin_end(18);
         body.set_margin_top(18);
         body.set_margin_bottom(18);
-        dialog.set_child(Some(&body));
+        let picker = matches!(kind, "join" | "dm");
+        let close: Rc<dyn Fn()> = if picker {
+            let Some(overlay) = self.overlay.upgrade() else {
+                return;
+            };
+            let Some(content) = overlay.child() else {
+                return;
+            };
+            if !content.is_sensitive() {
+                return;
+            }
+            let prior_focus = gtk::prelude::GtkWindowExt::focus(&window).map(|w| w.downgrade());
+            let backdrop = gtk::CenterBox::new();
+            backdrop.set_widget_name("directory-backdrop");
+            backdrop.set_orientation(gtk::Orientation::Vertical);
+            body.add_css_class("palette-card");
+            body.set_halign(gtk::Align::Center);
+            body.set_size_request(300, -1);
+            body.append(
+                &gtk::Label::builder()
+                    .label(title)
+                    .xalign(0.)
+                    .css_classes(["title-3"])
+                    .build(),
+            );
+            backdrop.set_center_widget(Some(&body));
+            overlay.add_overlay(&backdrop);
+            content.set_sensitive(false);
+            let search = window
+                .lookup_action("search")
+                .and_downcast::<gtk::gio::SimpleAction>();
+            if let Some(a) = &search {
+                a.set_enabled(false);
+            }
+            let close: Rc<dyn Fn()> = Rc::new(glib::clone!(
+                #[weak]
+                backdrop,
+                #[weak]
+                overlay,
+                #[weak]
+                content,
+                move || {
+                    overlay.remove_overlay(&backdrop);
+                    content.set_sensitive(true);
+                    if let Some(w) = prior_focus.as_ref().and_then(|w| w.upgrade()) {
+                        w.grab_focus();
+                    }
+                    if let Some(a) = &search {
+                        a.set_enabled(true);
+                    }
+                }
+            ));
+            let keys = gtk::EventControllerKey::new();
+            keys.connect_key_pressed(glib::clone!(
+                #[strong]
+                close,
+                move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape {
+                        close();
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                }
+            ));
+            backdrop.add_controller(keys);
+            close
+        } else {
+            dialog.set_child(Some(&body));
+            Rc::new(glib::clone!(
+                #[weak]
+                dialog,
+                move || dialog.close()
+            ))
+        };
         let owners: Vec<_> = clients
             .iter()
             .map(|c| c.user_id().unwrap().as_str())
@@ -198,6 +276,21 @@ impl Controls {
         let invitations = kind == "invitations";
         entry.set_visible(!invitations && kind != "leave");
         body.append(&entry);
+        if picker {
+            entry.set_icon_from_icon_name(
+                gtk::EntryIconPosition::Primary,
+                Some("system-search-symbolic"),
+            );
+            directory::install(
+                &body,
+                &accounts,
+                &entry,
+                &clients,
+                current.clone(),
+                kind,
+                self.runtime.clone(),
+            );
+        }
         let pending = gtk::DropDown::from_strings(&[]);
         pending.set_visible(invitations);
         body.append(&pending);
@@ -210,9 +303,9 @@ impl Controls {
         let cancel = gtk::Button::with_label("Cancel");
         buttons.append(&cancel);
         cancel.connect_clicked(glib::clone!(
-            #[weak]
-            dialog,
-            move |_| dialog.close()
+            #[strong]
+            close,
+            move |_| close()
         ));
         let invited = Rc::new(RefCell::new(Vec::<Room>::new()));
         for (op, label) in if invitations {
@@ -238,8 +331,16 @@ impl Controls {
             });
             buttons.append(&go);
             if op != "decline" {
-                dialog.set_default_widget(Some(&go));
-                entry.set_activates_default(true);
+                if picker {
+                    entry.connect_activate(glib::clone!(
+                        #[weak]
+                        go,
+                        move |_| go.emit_clicked()
+                    ));
+                } else {
+                    dialog.set_default_widget(Some(&go));
+                    entry.set_activates_default(true);
+                }
             }
             let controls = self.clone();
             go.connect_clicked(glib::clone!(
@@ -255,8 +356,8 @@ impl Controls {
                 invited,
                 #[strong]
                 entry,
-                #[weak]
-                dialog,
+                #[strong]
+                close,
                 #[weak]
                 body,
                 #[weak]
@@ -286,11 +387,13 @@ impl Controls {
                     let job = controls
                         .runtime
                         .spawn(async move { perform(op, client, &input, room).await });
+                    let close = close.clone();
                     glib::spawn_future_local(async move {
                         let result = job.await.map_err(Failure::from).and_then(|r| r);
                         body.set_sensitive(true);
                         match result {
                             Ok(change) => {
+                                close();
                                 if controls.state.borrow().accounts.contains_key(&owner) {
                                     match change {
                                         Change::Open(r, event) => {
@@ -300,7 +403,6 @@ impl Controls {
                                         Change::Invited => {}
                                     }
                                 }
-                                dialog.close();
                             }
                             Err(e) => error.set_text(&e.to_string()),
                         }
@@ -309,11 +411,15 @@ impl Controls {
             ));
         }
         if invitations {
+            let initial = initial.to_owned();
             let refresh = move |a: &gtk::DropDown| {
-                let rooms = clients
+                let mut rooms = clients
                     .get(a.selected() as usize)
                     .map(Client::invited_rooms)
                     .unwrap_or_default();
+                if !initial.is_empty() {
+                    rooms.retain(|r| r.room_id().as_str() == initial);
+                }
                 let names: Vec<_> = rooms
                     .iter()
                     .map(|r| format!("{} · {}", room_name(r), r.room_id()))
@@ -321,7 +427,12 @@ impl Controls {
                 pending.set_model(Some(&gtk::StringList::new(
                     &names.iter().map(String::as_str).collect::<Vec<_>>(),
                 )));
-                pending.set_selected(0);
+                pending.set_selected(
+                    rooms
+                        .iter()
+                        .position(|r| r.room_id().as_str() == initial)
+                        .unwrap_or(0) as u32,
+                );
                 error.set_text(if rooms.is_empty() {
                     "No pending invitations for this account"
                 } else {
@@ -332,12 +443,17 @@ impl Controls {
             refresh(&accounts);
             accounts.connect_selected_notify(refresh);
         }
-        dialog.present();
+        if picker {
+            entry.grab_focus();
+        } else {
+            dialog.present();
+        }
     }
 }
 
 pub(super) fn install(
     window: &gtk::ApplicationWindow,
+    overlay: &gtk::Overlay,
     state: Rc<RefCell<State>>,
     open: Open,
     chats: Chats,
@@ -349,6 +465,7 @@ pub(super) fn install(
         chats,
         runtime,
         window: window.downgrade(),
+        overlay: overlay.downgrade(),
     };
     for kind in ["dm", "create", "join", "invitations", "invite", "leave"] {
         let action = gtk::gio::SimpleAction::new(kind, None);
@@ -356,6 +473,17 @@ pub(super) fn install(
         action.connect_activate(move |_, _| controls.show(kind, "", None));
         window.add_action(&action);
     }
+    let review = gtk::gio::SimpleAction::new(
+        "review-invitation",
+        Some(&<(String, String)>::static_variant_type()),
+    );
+    let review_controls = controls.clone();
+    review.connect_activate(move |_, arg| {
+        if let Some((owner, room)) = arg.and_then(|v| v.get::<(String, String)>()) {
+            review_controls.show("invitations", &room, Some(&owner));
+        }
+    });
+    window.add_action(&review);
     let link = gtk::gio::SimpleAction::new(
         "matrix-link",
         Some(&<(String, String)>::static_variant_type()),

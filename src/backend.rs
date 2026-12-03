@@ -285,11 +285,20 @@ pub async fn watch(room: Room, generation: u64, target: Option<Focus>, mut outpu
             return;
         }
     };
+    watch_timeline(timeline, generation, thread, output).await;
+}
+
+pub async fn watch_timeline(
+    timeline: Arc<Timeline>,
+    generation: u64,
+    fetch_history: bool,
+    mut output: Sender<Update>,
+) {
     let (mut items, stream) = timeline.subscribe().await;
     futures_util::pin_mut!(stream);
     let mut fetched = std::collections::HashSet::new();
     let mut fetches = tokio::task::JoinSet::new();
-    if thread {
+    if fetch_history {
         let t = timeline.clone();
         let mut out = output.clone();
         fetches.spawn(async move {

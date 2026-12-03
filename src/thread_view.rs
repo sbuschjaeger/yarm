@@ -16,12 +16,19 @@ use std::{
 use tokio::{runtime::Runtime, task::JoinHandle};
 
 type ThreadKey = (String, String, OwnedEventId);
+struct Prepared {
+    key: ThreadKey,
+    updates: futures_channel::mpsc::Receiver<Update>,
+    task: JoinHandle<()>,
+}
 #[derive(Default)]
 struct ThreadState {
     active: Option<ThreadKey>,
     watch: Option<JoinHandle<()>>,
     timeline: Option<Arc<Timeline>>,
     drafts: BTreeMap<ThreadKey, String>,
+    recent: Option<(ThreadKey, Arc<Timeline>)>,
+    preparing: Option<Prepared>,
 }
 #[derive(Clone)]
 pub(super) struct ThreadView {
@@ -30,6 +37,7 @@ pub(super) struct ThreadView {
     entry: gtk::Entry,
     send: gtk::Button,
     status: gtk::Label,
+    room_label: gtk::Label,
     model: gtk::gio::ListStore,
     runtime: Arc<Runtime>,
     version: Rc<Cell<u64>>,
@@ -51,11 +59,21 @@ impl ThreadView {
             .hexpand(true)
             .build();
         title.add_css_class("title-3");
-        top.append(&title);
+        let heading = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        heading.set_hexpand(true);
+        heading.append(&title);
+        let room_label = gtk::Label::builder()
+            .xalign(0.)
+            .css_classes(["caption", "dim-label"])
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        heading.append(&room_label);
+        top.append(&heading);
         let close = gtk::Button::builder()
             .icon_name("window-close-symbolic")
             .tooltip_text("Close thread")
             .build();
+        close.set_widget_name("thread-close");
         close.add_css_class("flat");
         top.append(&close);
         sidebar.append(&top);
@@ -102,6 +120,7 @@ impl ThreadView {
             entry,
             send: send.clone(),
             status,
+            room_label,
             model,
             runtime,
             version: Default::default(),
@@ -169,10 +188,10 @@ impl ThreadView {
                     button,
                     async move {
                         let result = task.await;
-                        button.set_sensitive(true);
                         if view.version.get() != revision {
                             return;
                         }
+                        button.set_sensitive(true);
                         match result {
                             Ok(Ok(_)) if view.entry.text() == text => view.entry.set_text(""),
                             Ok(Ok(_)) => {}
@@ -211,14 +230,56 @@ impl ThreadView {
         self.model.remove_all();
         self.entry.set_text("");
     }
+    pub fn prepare(&self, room: &Room, items: &[Arc<matrix_sdk_ui::timeline::TimelineItem>]) {
+        let mut s = self.state.borrow_mut();
+        if s.active.is_some() || s.preparing.is_some() {
+            return;
+        }
+        let Some(id) = items
+            .iter()
+            .rev()
+            .filter_map(|i| i.as_event())
+            .find(|e| {
+                e.content()
+                    .thread_summary()
+                    .is_some_and(|summary| summary.num_replies > 0)
+            })
+            .and_then(|e| e.event_id())
+            .map(ToOwned::to_owned)
+        else {
+            return;
+        };
+        let key = (
+            room.client().user_id().unwrap().to_string(),
+            room.room_id().to_string(),
+            id.clone(),
+        );
+        if s.recent.as_ref().is_some_and(|(k, _)| k == &key) {
+            return;
+        }
+        let (tx, updates) = futures_channel::mpsc::channel(1);
+        let task = self
+            .runtime
+            .spawn(backend::watch(room.clone(), 0, Some(Focus::Thread(id)), tx));
+        s.preparing = Some(Prepared { key, task, updates });
+    }
     pub fn close(&self) {
+        if let Some(prep) = self.state.borrow_mut().preparing.take() {
+            prep.task.abort();
+        }
         self.split.set_show_sidebar(false);
     }
     pub fn forget(&self, owner: &str) {
-        self.state
-            .borrow_mut()
-            .drafts
-            .retain(|(a, _, _), _| a != owner);
+        let mut s = self.state.borrow_mut();
+        s.drafts.retain(|(a, _, _), _| a != owner);
+        if s.preparing.as_ref().is_some_and(|p| p.key.0 == owner)
+            && let Some(p) = s.preparing.take()
+        {
+            p.task.abort();
+        }
+        if s.recent.as_ref().is_some_and(|(key, _)| key.0 == owner) {
+            s.recent = None;
+        }
     }
     pub fn open(
         &self,
@@ -236,6 +297,7 @@ impl ThreadView {
             return;
         }
         self.reset();
+        self.room_label.set_text(&backend::room_name(&room));
         self.send.set_sensitive(false);
         let revision = self.version.get();
         let mut previous: Vec<_> = cached
@@ -269,17 +331,52 @@ impl ThreadView {
             );
             self.workspace
                 .change(&key.0, |v| v.thread = Some((key.1.clone(), key.2.clone())));
-            s.active = Some(key);
+            s.active = Some(key.clone());
         }
         self.split.set_show_sidebar(true);
         self.status.set_text("Loading thread…");
-        let (tx, mut rx) = futures_channel::mpsc::channel(8);
-        self.state.borrow_mut().watch = Some(self.runtime.spawn(backend::watch(
-            room.clone(),
-            revision,
-            Some(Focus::Thread(id)),
-            tx,
-        )));
+        let warm = self
+            .state
+            .borrow()
+            .recent
+            .as_ref()
+            .filter(|(k, _)| k == &key)
+            .map(|(_, t)| t.clone());
+        let preparation = self.state.borrow_mut().preparing.take().and_then(|p| {
+            if p.key == key {
+                Some(p)
+            } else {
+                p.task.abort();
+                None
+            }
+        });
+        let (task, mut rx) = if let Some(p) = preparation {
+            (p.task, p.updates)
+        } else {
+            let (tx, rx) = futures_channel::mpsc::channel(8);
+            let task = if let Some(t) = warm {
+                self.runtime.spawn(async move {
+                    let fetch = t
+                        .items()
+                        .await
+                        .iter()
+                        .filter(|i| i.as_event().is_some())
+                        .take(2)
+                        .count()
+                        < 2;
+                    backend::watch_timeline(t, revision, fetch, tx).await;
+                })
+            } else {
+                self.runtime.spawn(backend::watch(
+                    room.clone(),
+                    revision,
+                    Some(Focus::Thread(id)),
+                    tx,
+                ))
+            };
+            (task, rx)
+        };
+        self.state.borrow_mut().watch = Some(task);
         let view = self.clone();
         glib::spawn_future_local(async move {
             while let Some(update) = rx.next().await {
@@ -291,9 +388,12 @@ impl ThreadView {
                         if view.state.borrow().timeline.is_none() {
                             view.send.set_sensitive(true);
                         }
+                        view.state.borrow_mut().recent = Some((key.clone(), t.clone()));
                         view.state.borrow_mut().timeline = Some(t);
-                        timeline_view::update(&view.model, &previous, &items, &room);
-                        previous = items;
+                        if !items.is_empty() || previous.is_empty() {
+                            timeline_view::update(&view.model, &previous, &items, &room);
+                            previous = items;
+                        }
                         view.status.set_text("");
                     }
                     Update::Status(message) => view.status.set_text(&message),

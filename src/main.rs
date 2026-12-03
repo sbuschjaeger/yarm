@@ -208,6 +208,8 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     let room_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     room_header.add_css_class("room-toolbar");
     room_header.append(&browse);
+    let room_avatar = adw::Avatar::new(26, Some("Matrix"), true);
+    room_header.append(&room_avatar);
     heading.set_hexpand(true);
     room_header.append(&heading);
 
@@ -773,6 +775,12 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         composer,
         #[strong]
         send,
+        #[strong]
+        avatars,
+        #[strong]
+        room_avatar,
+        #[strong]
+        placeholder,
         move |room: Room, target: Option<backend::Focus>| {
             if let Some(backend::Focus::Thread(root)) = target {
                 thread.open(room, root, &state.borrow().events);
@@ -818,6 +826,26 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             composer.grab_focus();
             let title = backend::room_name(&room);
             heading.set_text(&title);
+            room_avatar.set_text(Some(&title));
+            placeholder.set_text(&format!("Message {title}…"));
+            let active_room = room.clone();
+            avatars.bind(
+                &room_avatar,
+                client.clone(),
+                room.avatar_url(),
+                glib::clone!(
+                    #[strong]
+                    state,
+                    move || {
+                        state.try_borrow().is_ok_and(|s| {
+                            s.selected.as_ref().is_some_and(|(owner, r)| {
+                                owner == active_room.client().user_id().unwrap().as_str()
+                                    && r.room_id() == active_room.room_id()
+                            })
+                        })
+                    }
+                ),
+            );
             let security = room.encryption_state();
             let protection = if security.is_encrypted() {
                 "End-to-end encrypted"
@@ -1156,6 +1184,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     );
     conversations::install(
         &window,
+        &overlay,
         state.clone(),
         open.clone(),
         chats.clone(),
@@ -1521,6 +1550,9 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                                 glib::ControlFlow::Break
                             }
                         ));
+                    }
+                    if let Some((_, room)) = &s.selected {
+                        thread.prepare(room, &lines);
                     }
                     s.events = lines;
                 }

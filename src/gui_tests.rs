@@ -627,6 +627,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
     assert_ne!(tabs.first_child(), tabs.last_child());
     win.set_default_size(1200, 740);
     wait(|| win.width() > 1000)?;
+    let thread_start = Instant::now();
     gtk::prelude::WidgetExt::activate_action(
         &win,
         "win.open-thread",
@@ -638,6 +639,10 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
             && replies.model().unwrap().n_items() > 0
             && get("thread-send").is_sensitive()
     })?;
+    eprintln!(
+        "First thread to content and enabled reply {:.1} ms",
+        thread_start.elapsed().as_secs_f64() * 1000.
+    );
     if env::var_os("MATRIX_TEST_A11Y").is_some() {
         let mut probe = std::process::Command::new("/usr/bin/python3")
             .arg("tests/accessibility.py")
@@ -649,8 +654,30 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
     reply.set_text("A reply from the thread pane");
     reply.emit_activate();
     wait(|| reply.text().is_empty() && replies.model().unwrap().n_items() > 1)?;
+    get("thread-close")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    let reopen = Instant::now();
+    gtk::prelude::WidgetExt::activate_action(
+        &win,
+        "win.open-thread",
+        Some(&env::var("MATRIX_TEST_EVENT")?.to_variant()),
+    )?;
+    wait(|| replies.model().unwrap().n_items() > 1 && get("thread-send").is_sensitive())?;
+    eprintln!(
+        "Thread reopen to cached replies {:.1} ms",
+        reopen.elapsed().as_secs_f64() * 1000.
+    );
     if let Some(path) = env::var_os("MATRIX_TEST_SCREENSHOT") {
         snapshot(path)?;
+    }
+    if let Some(path) = env::var_os("MATRIX_TEST_DARK_SCREENSHOT") {
+        scheme.set_selected(2);
+        let frame = Instant::now();
+        wait(|| frame.elapsed() >= Duration::from_millis(350))?;
+        snapshot(path)?;
+        scheme.set_selected(0);
     }
     let nav = get("room-navigation")
         .downcast::<adw::OverlaySplitView>()
@@ -1282,16 +1309,39 @@ fn conversation_flows(
                     })
                     .ok_or("Missing identity")?,
             );
-            get("conversation-input")
-                .downcast::<gtk::Entry>()
-                .unwrap()
-                .set_text(input);
+            let entry = get("conversation-input").downcast::<gtk::Entry>().unwrap();
+            if kind == "dm" && input == "@peer:localhost" {
+                entry.set_text("peer");
+                let results = get("directory-results");
+                let key = format!("directory-result-{input}");
+                wait(|| widget(&results, &key).is_some())?;
+                widget(&results, &key)
+                    .unwrap()
+                    .downcast::<gtk::Button>()
+                    .unwrap()
+                    .emit_clicked();
+                assert_eq!(entry.text(), input);
+            } else {
+                if kind == "join" && input == "#fixture:localhost" {
+                    entry.set_text(&env::var("MATRIX_TEST_ROOM_NAME")?);
+                    let results = get("directory-results");
+                    let room = env::var("MATRIX_TEST_ROOM")?;
+                    let key = format!("directory-result-{room}");
+                    wait(|| widget(&results, &key).is_some())?;
+                    widget(&results, &key)
+                        .unwrap()
+                        .downcast::<gtk::Button>()
+                        .unwrap()
+                        .emit_clicked();
+                    assert_eq!(entry.text(), room);
+                }
+                entry.set_text(input);
+            }
             let button = get(&format!("conversation-{submit}"))
                 .downcast::<gtk::Button>()
                 .unwrap();
-            let dialog = button.root().and_downcast::<gtk::Window>().unwrap();
             button.emit_clicked();
-            wait(|| !dialog.is_visible()).map_err(|e| {
+            wait(|| !button.is_mapped()).map_err(|e| {
                 format!(
                     "{e} while {kind}/{submit} for {account}: {}",
                     get("conversation-status")
@@ -1308,7 +1358,15 @@ fn conversation_flows(
     eprintln!("Checking DM, notification modes and mentions");
     run("dm", probe, peer, "dm")?;
     wait(|| banner.is_visible())?;
-    run("invitations", peer, "", "accept")?;
+    let invitation = banner
+        .last_child()
+        .and_downcast::<gtk::Button>()
+        .ok_or("Missing invitation row")?;
+    invitation.emit_clicked();
+    get("conversation-accept")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
     wait(|| details.text().contains(peer) && details.text().contains("End-to-end encrypted"))?;
     let room_id = details.text().lines().nth(1).unwrap().to_string();
     let status = get("connection-status").downcast::<gtk::Label>().unwrap();

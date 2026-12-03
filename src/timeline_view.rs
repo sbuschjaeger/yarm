@@ -98,7 +98,9 @@ pub fn new(
                     }
                 }
             ));
-            row.append(&label);
+            let heading = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            heading.append(&label);
+            row.append(&heading);
             row.append(
                 &gtk::Picture::builder()
                     .content_fit(gtk::ContentFit::Contain)
@@ -170,7 +172,9 @@ pub fn new(
                     ));
                 }
             ));
-            tools.append(&save);
+            save.set_halign(gtk::Align::End);
+            save.set_valign(gtk::Align::Start);
+            heading.append(&save);
             let more = gtk::Button::builder()
                 .icon_name("view-more-symbolic")
                 .tooltip_text("Message actions · Reply, react or edit")
@@ -197,7 +201,18 @@ pub fn new(
             day.add_css_class("dim-label");
             day.set_margin_top(10);
             day.set_margin_bottom(6);
-            outer.append(&day);
+            let divider = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            divider.add_css_class("day-divider");
+            for before in [true, false] {
+                let rule = gtk::Separator::new(gtk::Orientation::Horizontal);
+                rule.set_hexpand(true);
+                rule.set_valign(gtk::Align::Center);
+                divider.append(&rule);
+                if before {
+                    divider.append(&day);
+                }
+            }
+            outer.append(&divider);
             outer.append(&line);
             item.set_child(Some(&outer));
         }
@@ -224,8 +239,14 @@ pub fn new(
         let event = row.item.as_event().unwrap();
         let outer = item.child().unwrap();
         outer.set_widget_name(event.event_id().map_or("local-message", |id| id.as_str()));
-        let day = outer.first_child().and_downcast::<gtk::Label>().unwrap();
-        day.set_visible(row.day.is_some());
+        let divider = outer.first_child().unwrap();
+        divider.set_visible(row.day.is_some());
+        let day = divider
+            .first_child()
+            .unwrap()
+            .next_sibling()
+            .and_downcast::<gtk::Label>()
+            .unwrap();
         day.set_text(row.day.as_deref().unwrap_or(""));
         let line = outer.last_child().unwrap();
         let avatar = line.first_child().and_downcast::<adw::Avatar>().unwrap();
@@ -262,8 +283,7 @@ pub fn new(
         });
         let tools = line.last_child().unwrap();
         let attach = actions::attachment(event);
-        tools.first_child().unwrap().set_visible(attach.is_some());
-        tools.set_visible(message && (show_threads || attach.is_some()));
+        tools.set_visible(message && show_threads);
         let widget = tools.prev_sibling().unwrap();
         for (class, enabled) in [
             ("message-bubble", message),
@@ -276,7 +296,13 @@ pub fn new(
                 widget.remove_css_class(class);
             }
         }
-        let label = widget.first_child().and_downcast::<gtk::Label>().unwrap();
+        let label = widget
+            .first_child()
+            .unwrap()
+            .first_child()
+            .and_downcast::<gtk::Label>()
+            .unwrap();
+        label.next_sibling().unwrap().set_visible(attach.is_some());
         label.set_markup(&actions::render(
             row.room.room_id(),
             event,

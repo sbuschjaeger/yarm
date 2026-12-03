@@ -121,7 +121,6 @@ pub(super) fn install(
         ("Direct message…", "dm", "mail-message-new-symbolic"),
         ("Create private room…", "create", "list-add-symbolic"),
         ("Open or join room…", "join", "go-next-symbolic"),
-        ("Invitations…", "invitations", "mail-unread-symbolic"),
     ] {
         let b = gtk::Button::new();
         b.add_css_class("flat");
@@ -139,17 +138,23 @@ pub(super) fn install(
     }
     tools.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     side.append(&bar);
-    let invites = gtk::Button::builder()
-        .action_name("win.invitations")
-        .visible(false)
-        .build();
-    invites.set_widget_name("pending-invitations");
-    side.append(&invites);
     filter.set_margin_start(10);
     filter.set_margin_end(10);
     filter.set_margin_top(6);
     filter.set_margin_bottom(6);
     side.append(&filter);
+    let invites = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    invites.set_widget_name("pending-invitations");
+    invites.set_visible(false);
+    let invites_scroll = gtk::ScrolledWindow::builder()
+        .child(&invites)
+        .max_content_height(180)
+        .propagate_natural_height(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    invites_scroll.set_visible(false);
+    side.append(&invites_scroll);
+    let invitation_keys = RefCell::new(Vec::new());
     let unread = gtk::CheckButton::with_label("Unread only");
     tools.append(&unread);
     let sort = gtk::DropDown::from_strings(&[
@@ -204,13 +209,53 @@ pub(super) fn install(
         selection,
         move || {
             let mut state = state.borrow_mut();
-            let count: usize = state
+            let mut invitations: Vec<_> = state
                 .accounts
-                .values()
-                .map(|(a, _)| a.client.invited_rooms().len())
-                .sum();
-            invites.set_visible(count > 0);
-            invites.set_label(&format!("Room invitations ({count})"));
+                .iter()
+                .flat_map(|(owner, (account, _))| {
+                    account
+                        .client
+                        .invited_rooms()
+                        .into_iter()
+                        .map(move |r| (owner.clone(), r.room_id().to_string(), room_name(&r)))
+                })
+                .collect();
+            invitations.sort();
+            if *invitation_keys.borrow() != invitations {
+                while let Some(child) = invites.first_child() {
+                    invites.remove(&child);
+                }
+                invites.set_visible(!invitations.is_empty());
+                invites_scroll.set_visible(!invitations.is_empty());
+                let title = gtk::Label::builder()
+                    .label("Invitations")
+                    .xalign(0.)
+                    .build();
+                title.add_css_class("caption-heading");
+                invites.append(&title);
+                for (owner, id, name) in &invitations {
+                    let button = gtk::Button::new();
+                    button.add_css_class("flat");
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    row.append(&gtk::Image::from_icon_name("mail-unread-symbolic"));
+                    let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                    for (value, class) in [(name, "heading"), (owner, "dim-label")] {
+                        let label = gtk::Label::builder()
+                            .label(value)
+                            .xalign(0.)
+                            .ellipsize(gtk::pango::EllipsizeMode::End)
+                            .build();
+                        label.add_css_class(class);
+                        text.append(&label);
+                    }
+                    row.append(&text);
+                    button.set_child(Some(&row));
+                    button.set_action_target_value(Some(&(owner, id).to_variant()));
+                    button.set_action_name(Some("win.review-invitation"));
+                    invites.append(&button);
+                }
+                *invitation_keys.borrow_mut() = invitations;
+            }
             let layout = layout.borrow();
             state.groups = layout
                 .placements
@@ -439,6 +484,7 @@ pub(super) fn install(
                 .and_downcast::<gtk::StringObject>()
                 .unwrap()
                 .string();
+            line.remove_css_class("has-unread");
             line.set_opacity(1.0);
             label.set_text(&caption);
             line.set_tooltip_text(None);
@@ -476,6 +522,7 @@ pub(super) fn install(
                     ));
                     account_line.set_visible(true);
                     if unread {
+                        line.add_css_class("has-unread");
                         let amount = if mentions > 0 { mentions } else { count };
                         let value = match amount {
                             0 => "•".to_owned(),

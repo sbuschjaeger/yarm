@@ -93,13 +93,24 @@ impl Chats {
             let owner = room.client().user_id().unwrap().to_string();
             let title = format!("{} · {owner}", room_name(room));
             let text = gtk::Label::builder()
-                .label(&title)
+                .label(room_name(room))
                 .ellipsize(gtk::pango::EllipsizeMode::End)
                 .max_width_chars(23)
                 .build();
+            let contents = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            contents.append(&adw::Avatar::new(20, Some(&room_name(room)), true));
+            contents.append(&text);
+            let identity = gtk::Label::builder()
+                .label(room.client().user_id().unwrap().localpart())
+                .max_width_chars(10)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
+            identity.add_css_class("caption");
+            identity.add_css_class("dim-label");
+            contents.append(&identity);
             let pick = gtk::Button::builder()
                 .accessible_role(gtk::AccessibleRole::Tab)
-                .child(&text)
+                .child(&contents)
                 .tooltip_text(format!("{} · {owner}", room_name(room)))
                 .build();
             pick.update_property(&[gtk::accessible::Property::Label(&title)]);

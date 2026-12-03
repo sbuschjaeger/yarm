@@ -2,7 +2,7 @@
 
 Build and launch with `cargo run --locked`. Choose **Add account** on the welcome screen or open **Preferences** from the sidebar menu. Enter the homeserver URL and username, then sign in. **Remember session** stores the Matrix session and the key for its encrypted SQLite store and search index in Secret Service. Clear the checkbox for a temporary session. Additional sign-ins add accounts to the same sidebar.
 
-Use the **Rooms** menu to start a direct message, create a private encrypted room, or open a room ID, alias, or Matrix link. Choose the account that should act. Pending invitations appear above the room filter. Open **Room details** to invite someone or leave the room.
+Use the **Rooms** menu to start a direct message, create a private encrypted room, or open a room ID, alias, or Matrix link. Choose the account that should act. The open/join picker lists joined rooms and searches the homeserver’s public directory. The DM picker suggests existing contacts and room members, and searches the user directory as you type. Select a result and confirm, or enter a Matrix address directly. Invitations appear as individual rooms in a group above the ordinary room list. Select one to accept or decline it. Open **Room details** to invite someone or leave the room.
 
 In **Room details → Notifications**, choose **Account default**, **All messages**, **Mentions only**, or **Mute** separately for each account and room. **Mark unread** keeps the room flagged while you continue to view it. **Jump to first unread** uses the read receipt from when you opened the room. When the server has no receipt, the client uses the unread count and loaded history.
 
@@ -24,7 +24,7 @@ Drop a room on the upper or lower half of another room to place it before or aft
 
 The composer supports Markdown headings, tables, lists, quotations, links and inline or fenced code. Use the ellipsis beside a message to reply or edit in the composer, react with an emoji, or delete your own message. Attachments have a highlighted card and a download button in both timeline styles. Under **Preferences → Composer**, choose whether sending jumps to the bottom and whether new messages always scroll a live chat. Historical views have compact controls in the room header for later messages and returning to live chat.
 
-The search palette in the running GTK client: [light appearance](docs/search-light.png) and [dark appearance](docs/search-dark.png).
+See the conversation and thread in [light appearance](docs/chat-wide.png) or [dark appearance](docs/chat-dark.png), and the [Ctrl+K search palette](docs/search-dark.png).
 
 ## Prerequisites
 

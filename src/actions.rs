@@ -2,7 +2,7 @@ use crate::{State, backend::Focus, search::Open};
 use adw::prelude::{MessageDialogExt, MessageDialogExtManual};
 use gtk::{glib, prelude::*};
 use matrix_sdk::room::edit::EditedContent;
-use matrix_sdk_ui::timeline::EventTimelineItem;
+use matrix_sdk_ui::timeline::{EventTimelineItem, Timeline, TimelineEventItemId, TimelineUniqueId};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use tokio::runtime::Runtime;
 
@@ -219,9 +219,29 @@ pub fn render(
 }
 
 #[derive(Clone)]
+struct MessageTarget {
+    id: TimelineEventItemId,
+    row: TimelineUniqueId,
+}
+impl MessageTarget {
+    async fn resolve(&self, timeline: &Timeline) -> TimelineEventItemId {
+        if matches!(self.id, TimelineEventItemId::TransactionId(_))
+            && let Some(event) = timeline
+                .items()
+                .await
+                .iter()
+                .find(|i| i.unique_id() == &self.row)
+                .and_then(|i| i.as_event())
+        {
+            return event.identifier();
+        }
+        self.id.clone()
+    }
+}
+#[derive(Clone)]
 enum Mode {
     Reply(matrix_sdk::ruma::OwnedEventId),
-    Edit(matrix_sdk_ui::timeline::TimelineEventItemId),
+    Edit(MessageTarget),
 }
 #[derive(Clone)]
 pub(super) struct Inline {
@@ -322,10 +342,23 @@ impl Inline {
                 Some(Mode::Reply(id)) => {
                     timeline.send_reply(message.into(), id).await?;
                 }
-                Some(Mode::Edit(id)) => {
-                    timeline
-                        .edit(&id, EditedContent::RoomMessage(message.into()))
-                        .await?;
+                Some(Mode::Edit(target)) => {
+                    let id = target.resolve(&timeline).await;
+                    let result = timeline
+                        .edit(&id, EditedContent::RoomMessage(message.clone().into()))
+                        .await;
+                    if matches!(
+                        result,
+                        Err(matrix_sdk_ui::timeline::Error::EventNotInTimeline(_))
+                    ) && let updated = target.resolve(&timeline).await
+                        && updated != id
+                    {
+                        timeline
+                            .edit(&updated, EditedContent::RoomMessage(message.into()))
+                            .await?;
+                    } else {
+                        result?;
+                    }
                 }
                 None => {
                     timeline.send(message.into()).await?;
@@ -351,10 +384,7 @@ pub(super) fn install(
     pop.set_parent(list);
 
     let reaction = Rc::new(RefCell::new(
-        None::<(
-            Arc<matrix_sdk_ui::timeline::Timeline>,
-            matrix_sdk_ui::timeline::TimelineEventItemId,
-        )>,
+        None::<(Arc<matrix_sdk_ui::timeline::Timeline>, MessageTarget)>,
     ));
     let picker = crate::emoji::palette(glib::clone!(
         #[strong]
@@ -368,7 +398,8 @@ pub(super) fn install(
                 return;
             };
             let emoji = emoji.to_string();
-            let job = runtime.spawn(async move { t.toggle_reaction(&id, &emoji).await });
+            let job = runtime
+                .spawn(async move { t.toggle_reaction(&id.resolve(&t).await, &emoji).await });
             glib::spawn_future_local(glib::clone!(
                 #[strong]
                 status,
@@ -444,6 +475,7 @@ pub(super) fn install(
             return;
         };
         let generation = s.generation;
+        let row_id = s.events[index as usize].unique_id().clone();
         drop(s);
         while let Some(c) = menu.first_child() {
             menu.remove(&c);
@@ -531,6 +563,7 @@ pub(super) fn install(
             let inline = inline.clone();
             let room = room.clone();
             let event = event.clone();
+            let row_id = row_id.clone();
             let open = open.clone();
             let picker = picker.clone();
             let reaction = reaction.clone();
@@ -554,9 +587,21 @@ pub(super) fn install(
                             inline.begin(Mode::Reply(id), &event);
                         }
                     }
-                    "edit" => inline.begin(Mode::Edit(id), &event),
+                    "edit" => inline.begin(
+                        Mode::Edit(MessageTarget {
+                            id,
+                            row: row_id.clone(),
+                        }),
+                        &event,
+                    ),
                     "react" => {
-                        *reaction.borrow_mut() = Some((timeline.clone(), id));
+                        *reaction.borrow_mut() = Some((
+                            timeline.clone(),
+                            MessageTarget {
+                                id,
+                                row: row_id.clone(),
+                            },
+                        ));
                         picker.popup();
                     }
                     "thread" => {

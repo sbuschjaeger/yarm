@@ -31,14 +31,13 @@ pub fn palette(picked: impl Fn(&str) + 'static) -> gtk::Popover {
     body.append(&grid);
     let full = gtk::MenuButton::builder().label("All emoji…").build();
     body.append(&full);
-    // Construct once, outside the room switch and popover activation paths.
-    glib::idle_add_local_once(glib::clone!(
-        #[weak]
-        full,
+    // Keep the quick grid light until the searchable catalogue is requested.
+    full.set_create_popup_func(glib::clone!(
         #[weak]
         pop,
-        move || {
+        move |full| {
             let chooser = gtk::EmojiChooser::new();
+            let picked = picked.clone();
             chooser.connect_emoji_picked(move |_, s| {
                 picked(s);
                 pop.popdown();

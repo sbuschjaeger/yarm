@@ -1,6 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Matrix (Development)
+Name=YARM: Yet Another Rust Matrix Client
+Comment=A native Matrix client. Because apparently we needed another one.
+Keywords=YARM;Matrix;Chat;
 Exec=matrix-native-dev
 DBusActivatable=true
 Icon=org.example.MatrixNativeDev
@@ -11,5 +13,5 @@ StartupWMClass=org.example.MatrixNativeDev
 Actions=quit;
 
 [Desktop Action quit]
-Name=Quit Matrix
+Name=Quit YARM
 Exec=gapplication action org.example.MatrixNativeDev quit

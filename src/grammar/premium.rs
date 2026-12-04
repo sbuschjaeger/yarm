@@ -23,7 +23,7 @@ pub struct Credentials {
 
 fn store(credentials: &Credentials) -> Result<(), crate::backend::Failure> {
     let mut child = Command::new("secret-tool")
-        .args(["store", "--label=Matrix · LanguageTool Premium"])
+        .args(["store", "--label=YARM · LanguageTool Premium"])
         .args(ATTRIBUTES)
         .stdin(Stdio::piped())
         .spawn()?;

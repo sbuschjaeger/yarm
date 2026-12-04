@@ -62,10 +62,7 @@ async fn oauth_login(client: &Client) -> Result<(), Failure> {
         }],
         Localized::new(homepage.parse()?, None),
     );
-    metadata.client_name = Some(Localized::new(
-        "Native Matrix development client".to_owned(),
-        None,
-    ));
+    metadata.client_name = Some(Localized::new(crate::APP_NAME.to_owned(), None));
     let oauth = client.oauth();
     let auth = oauth
         .login(
@@ -106,7 +103,7 @@ fn secret_store(id: Uuid, credential: &Credential) -> Result<(), Failure> {
     let mut child = Command::new("secret-tool")
         .args([
             "store",
-            "--label=Matrix native development session",
+            "--label=YARM Matrix session",
             "application",
             "org.example.MatrixNativeDev",
             "account",
@@ -254,13 +251,13 @@ pub async fn login(
                         }
                         Ok(())
                     })
-                    .initial_device_display_name("Native Matrix development client")
+                    .initial_device_display_name(crate::APP_NAME)
                     .await?;
             } else {
                 client
                     .matrix_auth()
                     .login_username(user, &password)
-                    .initial_device_display_name("Native Matrix development client")
+                    .initial_device_display_name(crate::APP_NAME)
                     .await?;
             }
             Ok::<(), Failure>(())

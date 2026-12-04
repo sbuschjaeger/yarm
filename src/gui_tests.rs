@@ -254,6 +254,40 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         "First room switch {:.1} ms",
         switch.elapsed().as_secs_f64() * 1000.
     );
+    let snapshot = |path: std::ffi::OsString| -> Result<(), backend::Failure> {
+        let paintable = gtk::WidgetPaintable::new(Some(&win));
+        let mut node = None;
+        wait(|| {
+            let snap = gtk::Snapshot::new();
+            paintable.snapshot(&snap, win.width() as f64, win.height() as f64);
+            node = snap.to_node();
+            node.is_some()
+        })?;
+        win.renderer()
+            .ok_or("Window renderer unavailable")?
+            .render_texture(node.unwrap(), None)
+            .save_to_png(path)?;
+        Ok(())
+    };
+    if env::var_os("MATRIX_TEST_DRAG_COPY").is_some() {
+        win.present();
+        wait(|| messages.is_mapped())?;
+        check_timeline_copy(&win, &messages, false)?;
+        if let Some(path) = env::var_os("MATRIX_TEST_DARK_SCREENSHOT") {
+            get("color-scheme")
+                .downcast::<gtk::DropDown>()
+                .unwrap()
+                .set_selected(2);
+            let repaint = Instant::now();
+            wait(|| repaint.elapsed() >= Duration::from_millis(350))?;
+            snapshot(path)?;
+        }
+        get("show-bubbles")
+            .downcast::<adw::SwitchRow>()
+            .unwrap()
+            .set_active(false);
+        return check_timeline_copy(&win, &messages, true);
+    }
     let buffer = get("composer")
         .downcast::<sourceview5::View>()
         .unwrap()
@@ -403,31 +437,33 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
             .to_owned())
     };
     eprintln!("One account foreground {}", pss()?);
-    let bg = get("background-toggle")
-        .downcast::<gtk::CheckButton>()
-        .unwrap();
-    bg.set_active(true);
     win.present();
     wait(|| win.is_active())?;
-    win.close();
+    win.minimize();
     wait(|| !win.is_active())?;
     assert!(win.is_visible() && win.is_mapped());
     eprintln!("Minimized {}", pss()?);
+    let restore = || -> Result<(), backend::Failure> {
+        win.unminimize();
+        win.present();
+        if env::var_os("MATRIX_TEST_COMPOSITOR_BUS").is_some() && !win.is_active() {
+            let status = std::process::Command::new("/usr/bin/python3")
+                .args(["tests/compositor.py", "restore"])
+                .status()?;
+            assert!(status.success());
+        }
+        wait(|| win.is_active())
+    };
     let mut warm = Vec::new();
     for _ in 0..8 {
         let start = Instant::now();
-        win.unminimize();
-        win.present();
-        wait(|| win.is_active())?;
+        restore()?;
         warm.push(start.elapsed().as_secs_f64() * 1000.);
-        win.close();
+        win.minimize();
         wait(|| !win.is_active())?;
         assert!(win.is_visible() && win.is_mapped());
     }
-    win.unminimize();
-    win.present();
-    wait(|| win.is_active())?;
-    bg.set_active(false);
+    restore()?;
     eprintln!("Warm window milliseconds {warm:?}");
     if scale == 1 {
         let saved = glib::user_data_dir().join("matrix-native-dev/accounts");
@@ -645,21 +681,6 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
     gtk::prelude::WidgetExt::activate_action(&win, "win.search", None)?;
     let entry = get("search-query").downcast::<gtk::Entry>().unwrap();
     let results = get("search-results").downcast::<gtk::ListView>().unwrap();
-    let snapshot = |path: std::ffi::OsString| -> Result<(), backend::Failure> {
-        let paintable = gtk::WidgetPaintable::new(Some(&win));
-        let mut node = None;
-        wait(|| {
-            let snap = gtk::Snapshot::new();
-            paintable.snapshot(&snap, win.width() as f64, win.height() as f64);
-            node = snap.to_node();
-            node.is_some()
-        })?;
-        win.renderer()
-            .ok_or("Window renderer unavailable")?
-            .render_texture(node.unwrap(), None)
-            .save_to_png(path)?;
-        Ok(())
-    };
     wait(|| entry.is_mapped())?;
     eprintln!(
         "Quick switcher opened {:.1} ms",
@@ -1144,11 +1165,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
                 .string()
                 .ends_with("Work")
         );
-        for name in [
-            "autostart-toggle",
-            "notification-previews",
-            "background-toggle",
-        ] {
+        for name in ["autostart-toggle", "notification-previews"] {
             get(name)
                 .downcast::<gtk::CheckButton>()
                 .unwrap()
@@ -1165,11 +1182,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
             &status,
             false,
         );
-        for name in [
-            "autostart-toggle",
-            "notification-previews",
-            "background-toggle",
-        ] {
+        for name in ["autostart-toggle", "notification-previews"] {
             assert!(
                 widget(host.upcast_ref(), name)
                     .unwrap()
@@ -1579,5 +1592,75 @@ fn conversation_flows(
     run("join", peer, "#fixture:localhost", "join")?;
     assert!(details.text().contains(fixture.as_str()));
     assert!(details.text().lines().any(|line| line == peer));
+    Ok(())
+}
+
+fn check_timeline_copy(
+    win: &gtk::Window,
+    list: &gtk::ListView,
+    reverse: bool,
+) -> Result<(), backend::Failure> {
+    fn collect(
+        w: &gtk::Widget,
+        list: &gtk::ListView,
+        win: &gtk::Window,
+        rows: &mut Vec<(i32, i32, String)>,
+    ) {
+        if let Some(label) = w.downcast_ref::<gtk::Label>()
+            && label.is_selectable()
+            && label.is_mapped()
+            && label.text().contains("Selectable café message")
+            && let Some(bounds) = label.compute_bounds(list)
+            && bounds.y() >= 0.
+            && bounds.y() + bounds.height() < list.height() as f32
+            && let Some(bounds) = label.compute_bounds(win)
+        {
+            rows.push((
+                bounds.x() as i32 + 1,
+                bounds.y() as i32 + 5,
+                label.text().to_string(),
+            ));
+        }
+        let mut child = w.first_child();
+        while let Some(node) = child {
+            collect(&node, list, win, rows);
+            child = node.next_sibling();
+        }
+    }
+    win.fullscreen();
+    wait(|| win.is_fullscreen())?;
+    let settle = Instant::now();
+    wait(|| settle.elapsed() > Duration::from_millis(800))?;
+    let mut rows = Vec::new();
+    wait(|| {
+        rows.clear();
+        collect(list.upcast_ref(), list, win, &mut rows);
+        rows.len() >= 3
+    })?;
+    rows.sort_by_key(|row| row.1);
+    let [first, middle, last, ..] = &rows[..] else {
+        return Err("Need three visible timeline messages".into());
+    };
+    let endpoints = if reverse {
+        [last.0 + 20, last.1, first.0, first.1]
+    } else {
+        [first.0, first.1, last.0 + 20, last.1]
+    };
+    list.clipboard().set_text("");
+    let mut probe = std::process::Command::new("/usr/bin/python3")
+        .arg("tests/compositor.py")
+        .args(endpoints.map(|n| n.to_string()))
+        .spawn()?;
+    wait(|| probe.try_wait().ok().flatten().is_some())?;
+    assert!(probe.wait()?.success());
+    let text = glib::MainContext::default()
+        .block_on(list.clipboard().read_text_future())?
+        .unwrap_or_default();
+    assert!(
+        text.contains(middle.2.as_str()) && text.contains('\n'),
+        "Expected copied middle message {:?}, got {:?}",
+        middle.2,
+        text
+    );
     Ok(())
 }

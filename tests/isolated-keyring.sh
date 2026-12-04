@@ -4,6 +4,10 @@ set -eu
 : "${MATRIX_TEST_PORT:?disposable Synapse fixture required}"
 case "$XDG_DATA_HOME" in /tmp/*) ;; *) exit 2 ;; esac
 mkdir -p "$XDG_DATA_HOME"
+case "${WAYLAND_DISPLAY:-}" in
+    ""|/*) ;;
+    *) export WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ;;
+esac
 export XDG_RUNTIME_DIR="$XDG_DATA_HOME/runtime"
 mkdir -m 700 -p "$XDG_RUNTIME_DIR"
 control="$XDG_RUNTIME_DIR/keyring"

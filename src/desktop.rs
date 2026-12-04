@@ -26,6 +26,77 @@ fn remember(key: &str, active: bool) -> std::io::Result<()> {
     }
 }
 
+fn install_tray(window: &gtk::ApplicationWindow) {
+    let Some(header) = window.titlebar().and_downcast::<gtk::HeaderBar>() else {
+        return;
+    };
+    let button = gtk::Button::from_icon_name("go-bottom-symbolic");
+    button.set_tooltip_text(Some("Minimize to tray"));
+    button.set_visible(false);
+    header.pack_end(&button);
+    let Ok(helper) = gio::Subprocess::newv(
+        &[
+            "/usr/bin/python3".as_ref(),
+            "-c".as_ref(),
+            include_str!("../data/tray.py").as_ref(),
+        ],
+        gio::SubprocessFlags::STDIN_PIPE | gio::SubprocessFlags::STDOUT_PIPE,
+    ) else {
+        return;
+    };
+    let app = window.application().unwrap();
+    let hold = Rc::new(RefCell::new(None));
+    button.connect_clicked(glib::clone!(
+        #[weak]
+        window,
+        #[weak]
+        app,
+        #[strong]
+        hold,
+        move |_| {
+            *hold.borrow_mut() = Some(app.hold());
+            window.set_visible(false);
+        }
+    ));
+    window.connect_map(glib::clone!(
+        #[strong]
+        hold,
+        move |_| {
+            hold.borrow_mut().take();
+        }
+    ));
+    let stream = gio::DataInputStream::new(&helper.stdout_pipe().unwrap());
+    app.connect_shutdown(move |_| helper.force_exit());
+    glib::spawn_future_local(glib::clone!(
+        #[weak]
+        window,
+        #[weak]
+        app,
+        async move {
+            while let Ok(Some(line)) = stream.read_line_utf8_future(glib::Priority::DEFAULT).await {
+                match line.as_str() {
+                    "ready" => button.set_visible(true),
+                    "open" => window.present(),
+                    "quit" => {
+                        app.quit();
+                        return;
+                    }
+                    _ => {
+                        button.set_visible(false);
+                        if hold.borrow().is_some() {
+                            window.present();
+                        }
+                    }
+                }
+            }
+            button.set_visible(false);
+            if hold.borrow().is_some() {
+                window.present();
+            }
+        }
+    ));
+}
+
 pub(super) type Notify = Rc<dyn Fn(String, OwnedRoomId, OwnedEventId, Option<String>)>;
 pub(super) fn install(
     window: &gtk::ApplicationWindow,
@@ -39,7 +110,7 @@ pub(super) fn install(
     let app = window.application().unwrap();
     let row = gtk::Box::new(gtk::Orientation::Vertical, 12);
     let background = gtk::CheckButton::with_label(if flatpak {
-        "Keep syncing after close"
+        "Allow background synchronization"
     } else {
         "Minimize to the taskbar and keep syncing on close"
     });
@@ -72,7 +143,9 @@ pub(super) fn install(
             }
         ));
     }
-    row.append(&background);
+    if flatpak {
+        row.append(&background);
+    }
     row.append(&autostart);
     row.append(&previews);
     let quit = gtk::Button::with_label("Quit");
@@ -164,7 +237,7 @@ pub(super) fn install(
             ));
         }
     ));
-    if background.is_active() || autostart.is_active() {
+    if (flatpak && background.is_active()) || autostart.is_active() {
         configure();
     }
     background.connect_toggled(glib::clone!(
@@ -173,41 +246,46 @@ pub(super) fn install(
         move |_| configure()
     ));
     autostart.connect_toggled(move |_| configure());
-    let hold = Rc::new(RefCell::new(None));
-    window.connect_close_request(glib::clone!(
-        #[strong]
-        permitted,
-        #[strong]
-        state,
-        #[strong]
-        hold,
-        #[strong]
-        app,
-        move |win| {
-            if permitted.get()
-                && state
-                    .borrow()
-                    .accounts
-                    .values()
-                    .any(|(_, task)| task.is_some())
-            {
-                if flatpak {
+    if flatpak {
+        let hide = gtk::Button::with_label("Run in background");
+        hide.set_sensitive(false);
+        background
+            .bind_property("active", &hide, "sensitive")
+            .sync_create()
+            .build();
+        let hold = Rc::new(RefCell::new(None));
+        hide.connect_clicked(glib::clone!(
+            #[weak]
+            window,
+            #[weak]
+            app,
+            #[strong]
+            hold,
+            move |_| {
+                if permitted.get() {
                     *hold.borrow_mut() = Some(app.hold());
-                    win.set_visible(false);
-                    gtk::prelude::WidgetExt::unrealize(win);
-                } else {
-                    win.minimize();
+                    window.set_visible(false);
+                    gtk::prelude::WidgetExt::unrealize(&window);
                 }
-                glib::Propagation::Stop
-            } else {
-                app.quit();
-                glib::Propagation::Proceed
             }
+        ));
+        window.connect_map(move |_| {
+            hold.borrow_mut().take();
+        });
+        row.append(&hide);
+    } else {
+        install_tray(window);
+    }
+    window.connect_close_request(glib::clone!(
+        #[weak]
+        app,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_| {
+            app.quit();
+            glib::Propagation::Proceed
         }
     ));
-    window.connect_map(move |_| {
-        hold.borrow_mut().take();
-    });
     let stop = gio::SimpleAction::new("quit", None);
     stop.connect_activate(glib::clone!(
         #[weak]

@@ -8,7 +8,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 source_dir="$work/source"
 mkdir -p "$source_dir/.cargo"
-cp -r Cargo.toml Cargo.lock build.rs Makefile src examples data "$source_dir/"
+cp -r Cargo.toml Cargo.lock build.rs LICENSE icon.svg Makefile src examples data "$source_dir/"
 cargo vendor --locked "$source_dir/vendor" > "$source_dir/.cargo/config.toml"
 # Cargo emits the host's absolute vendor path; the SDK sees a fixed mount point.
 sed -i 's|^directory = .*|directory = "/run/build/source/vendor"|' "$source_dir/.cargo/config.toml"

@@ -205,13 +205,24 @@ pub fn render(
     };
     if continuation {
         return format!(
-            "{body}{} <small>{edited}{delivery}</small>",
+            "{body}{}<small>{edited}{delivery}</small>",
             glib::markup_escape_text(&reactions)
         );
     }
+    let name = glib::markup_escape_text(sender_name(event));
+    let style = adw::StyleManager::default();
+    let name = if style.is_high_contrast() {
+        name.to_string()
+    } else {
+        let color = if style.is_dark() {
+            "#b8dcff"
+        } else {
+            "#174675"
+        };
+        format!("<span foreground=\"{color}\">{name}</span>")
+    };
     format!(
-        "<b>{}</b>   <small>{}{}{}</small>\n{}{}",
-        glib::markup_escape_text(sender_name(event)),
+        "<b>{name}</b>   <small>{}{}{}</small>\n{}{}",
         time,
         edited,
         delivery,

@@ -9,11 +9,23 @@ use matrix_sdk_ui::timeline::TimelineItem;
 use std::{io::Cursor, sync::Arc};
 use tokio::{runtime::Runtime, sync::Semaphore};
 
+mod selection;
+
 struct Row {
     day: Option<String>,
     continuation: bool,
+    continues: bool,
     item: Arc<TimelineItem>,
     room: Room,
+}
+impl Row {
+    fn render(&self, label: &gtk::Label) {
+        label.set_markup(&actions::render(
+            self.room.room_id(),
+            self.item.as_event().unwrap(),
+            self.continuation,
+        ));
+    }
 }
 #[cfg(test)]
 pub(super) fn has_body(object: &glib::BoxedAnyObject, body: &str) -> bool {
@@ -67,16 +79,7 @@ pub fn new(
     show_threads: bool,
 ) -> (gtk::ListView, gio::ListStore) {
     let model = gio::ListStore::new::<glib::BoxedAnyObject>();
-    adw::StyleManager::default().connect_dark_notify(glib::clone!(
-        #[weak]
-        model,
-        move |_| {
-            let n = model.n_items();
-            if n > 0 {
-                model.items_changed(0, n, n);
-            }
-        }
-    ));
+    let range = selection::Selection::default();
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(glib::clone!(
         #[strong]
@@ -91,6 +94,24 @@ pub fn new(
                 .xalign(0.)
                 .selectable(true)
                 .build();
+            let refresh = glib::clone!(
+                #[weak]
+                item,
+                #[weak]
+                label,
+                move |_: &adw::StyleManager| {
+                    if let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() {
+                        obj.borrow::<Row>().render(&label);
+                    }
+                }
+            );
+            let style = adw::StyleManager::default();
+            let dark = style.connect_dark_notify(refresh.clone());
+            let contrast = style.connect_high_contrast_notify(refresh);
+            label.add_weak_ref_notify_local(move || {
+                style.disconnect(dark);
+                style.disconnect(contrast);
+            });
             label.connect_activate_link(glib::clone!(
                 #[weak]
                 item,
@@ -118,6 +139,10 @@ pub fn new(
                 }
             ));
             let heading = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let file_icon = gtk::Image::new();
+            file_icon.set_pixel_size(28);
+            file_icon.add_css_class("accent");
+            heading.append(&file_icon);
             heading.append(&label);
             row.append(&heading);
             row.append(
@@ -251,6 +276,7 @@ pub fn new(
         }
     ));
 
+    let bound = range.clone();
     factory.connect_bind(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
         let object = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
@@ -281,6 +307,16 @@ pub fn new(
         } else {
             line.remove_css_class("new-sender");
         }
+        for (class, active) in [
+            ("joined-above", row.continuation),
+            ("joined-below", row.continues),
+        ] {
+            if active {
+                line.add_css_class(class);
+            } else {
+                line.remove_css_class(class);
+            }
+        }
         line.set_margin_bottom(0);
         if message {
             line.remove_css_class("dim-label");
@@ -307,7 +343,6 @@ pub fn new(
         for (class, enabled) in [
             ("message-bubble", message),
             ("outgoing", message && event.is_own()),
-            ("attachment-card", attach.is_some()),
         ] {
             if enabled {
                 widget.add_css_class(class);
@@ -315,18 +350,36 @@ pub fn new(
                 widget.remove_css_class(class);
             }
         }
-        let label = widget
-            .first_child()
-            .unwrap()
-            .first_child()
-            .and_downcast::<gtk::Label>()
-            .unwrap();
+        let speaker = event
+            .sender()
+            .as_bytes()
+            .iter()
+            .fold(0usize, |n, &b| n.wrapping_mul(31).wrapping_add(b as usize))
+            % crate::appearance::SPEAKERS.len();
+        for index in 0..crate::appearance::SPEAKERS.len() {
+            let class = format!("speaker-{index}");
+            if message && !event.is_own() && index == speaker {
+                widget.add_css_class(&class);
+            } else {
+                widget.remove_css_class(&class);
+            }
+        }
+        let heading = widget.first_child().unwrap();
+        let icon = heading.first_child().and_downcast::<gtk::Image>().unwrap();
+        icon.set_visible(attach.is_some());
+        if attach.is_some() {
+            heading.add_css_class("attachment-card");
+            let name = event.content().as_message().map(|m| m.body()).unwrap_or("");
+            let (content_type, _) = gio::content_type_guess(Some(std::path::Path::new(name)), None);
+            icon.set_from_gicon(&gio::content_type_get_symbolic_icon(&content_type));
+            icon.set_tooltip_text(Some(&gio::content_type_get_description(&content_type)));
+        } else {
+            heading.remove_css_class("attachment-card");
+        }
+        let label = icon.next_sibling().and_downcast::<gtk::Label>().unwrap();
         label.next_sibling().unwrap().set_visible(attach.is_some());
-        label.set_markup(&actions::render(
-            row.room.room_id(),
-            event,
-            row.continuation,
-        ));
+        row.render(&label);
+        bound.bind(item, &label);
         let replies = widget.last_child().and_downcast::<gtk::Button>().unwrap();
         replies.set_visible(false);
         if show_threads
@@ -437,18 +490,20 @@ pub fn new(
             }
         ));
     });
-    (
-        gtk::ListView::new(
-            Some({
-                let selection = gtk::SingleSelection::new(Some(model.clone()));
-                selection.set_autoselect(false);
-                selection.set_can_unselect(true);
-                selection
-            }),
-            Some(factory),
-        ),
-        model,
-    )
+    let unbound = range.clone();
+    factory
+        .connect_unbind(move |_, obj| unbound.unbind(obj.downcast_ref::<gtk::ListItem>().unwrap()));
+    let list = gtk::ListView::new(
+        Some({
+            let selection = gtk::SingleSelection::new(Some(model.clone()));
+            selection.set_autoselect(false);
+            selection.set_can_unselect(true);
+            selection
+        }),
+        Some(factory),
+    );
+    range.install(&list, &model);
+    (list, model)
 }
 
 pub fn update(
@@ -472,12 +527,21 @@ pub fn update(
         .take_while(|(a, b)| Arc::ptr_eq(a, b))
         .count()
         .saturating_sub(1);
+    let start = start.saturating_sub(1);
     let date = |item: &TimelineItem| {
         let timestamp = item.as_event()?.timestamp();
         glib::DateTime::from_unix_local((u64::from(timestamp.get()) / 1000) as i64)
             .ok()?
             .format("%A, %e %B %Y")
             .ok()
+    };
+    let joined = |left: &TimelineItem, right: &TimelineItem| {
+        left.as_event().zip(right.as_event()).is_some_and(|(a, b)| {
+            a.sender() == b.sender()
+                && a.content().as_message().is_some()
+                && b.content().as_message().is_some()
+                && date(left) == date(right)
+        })
     };
     let added: Vec<_> = next[start..next.len() - tail]
         .iter()
@@ -486,19 +550,12 @@ pub fn update(
             let today = date(item);
             let previous = (start + offset).checked_sub(1).and_then(|i| date(&next[i]));
             glib::BoxedAnyObject::new(Row {
-                continuation: today == previous
-                    && (start + offset)
-                        .checked_sub(1)
-                        .and_then(|i| next[i].as_event())
-                        .zip(item.as_event())
-                        .is_some_and(|(a, b)| {
-                            a.sender() == b.sender()
-                                && a.content().as_message().is_some()
-                                && b.content().as_message().is_some()
-                                && u64::from(a.timestamp().get())
-                                    .abs_diff(u64::from(b.timestamp().get()))
-                                    < 300_000
-                        }),
+                continuation: (start + offset)
+                    .checked_sub(1)
+                    .is_some_and(|i| joined(&next[i], item)),
+                continues: next
+                    .get(start + offset + 1)
+                    .is_some_and(|later| joined(item, later)),
                 day: today
                     .filter(|v| Some(v) != previous.as_ref())
                     .map(|v| v.to_string()),

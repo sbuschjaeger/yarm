@@ -56,7 +56,10 @@ struct State {
     watch: Option<JoinHandle<()>>,
 }
 
+const APP_NAME: &str = "YARM: Yet Another Rust Matrix Client";
+
 fn main() -> glib::ExitCode {
+    glib::set_application_name(APP_NAME);
     glib::set_prgname(Some("org.example.MatrixNativeDev"));
     let runtime = Arc::new(Runtime::new().expect("Tokio runtime"));
     let app = gtk::Application::builder()
@@ -227,11 +230,11 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     let heading = gtk::Label::builder().xalign(0.).build();
     heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
     heading.add_css_class("heading");
-    heading.set_text("Matrix");
+    heading.set_text("YARM");
     let room_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     room_header.add_css_class("room-toolbar");
     room_header.append(&browse);
-    let room_avatar = adw::Avatar::new(26, Some("Matrix"), true);
+    let room_avatar = adw::Avatar::new(26, Some("YARM"), true);
     room_header.append(&room_avatar);
     heading.set_hexpand(true);
     room_header.append(&heading);
@@ -280,8 +283,8 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     let content_stack = gtk::Stack::new();
     let welcome = adw::StatusPage::builder()
         .icon_name("org.example.MatrixNativeDev")
-        .title("Your conversations")
-        .description("Add a Matrix account to get started.")
+        .title(APP_NAME)
+        .description("A native Matrix client. Because apparently we needed another one.")
         .build();
     let onboarding = gtk::Button::with_label("Add account");
     onboarding.set_action_name(Some("win.preferences"));
@@ -803,7 +806,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                 buffer.set_text("");
                 compose_row.set_visible(false);
                 content_stack.set_visible_child_name("welcome");
-                heading.set_text("Matrix");
+                heading.set_text("YARM");
                 info.set_visible(false);
             }
         ),
@@ -1139,7 +1142,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     toast.set_child(Some(&overlay));
     let window = gtk::ApplicationWindow::builder()
         .application(app)
-        .title("Matrix")
+        .title(APP_NAME)
         .default_width(960)
         .default_height(640)
         .child(&toast)

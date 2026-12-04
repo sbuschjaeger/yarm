@@ -99,6 +99,10 @@ def run(executable, args, demo=False):
                                                auth={"type": "m.login.dummy"}))["access_token"]
             api(base, f"rooms/{room}/invite", {"user_id": "@peer:localhost"}, token)
             api(base, f"rooms/{room}/join", {}, peer)
+            if os.environ.get("MATRIX_TEST_DRAG_COPY"):
+                for seq in range(5):
+                    api(base, f"rooms/{room}/send/m.room.message/drag-{seq}",
+                        dict(msgtype="m.text", body=f"Selectable café message {seq}"), peer, "PUT")
             if os.environ.get("MATRIX_TEST_HISTORY"):
                 for seq in range(32):
                     api(base, f"rooms/{room}/send/m.room.message/history-{seq}",

@@ -48,6 +48,7 @@
 - [x] Measure first thread open (90.5 ms to visible content with sending enabled) and reopen after a reply (55.4 ms) in the final GTK integration run on loopback Synapse. Verify selecting a suggested person and room, reviewing the exact invitation from the sidebar, and editing a message while its local echo becomes a confirmed Matrix event.
 - [x] Test glibc arena retention with the default renderer and two arenas. One-account foreground/background PSS measured 225,749/225,943 KiB and idle CPU 1.23%. The frame p95 rose to 120 ms during concurrent builds, so this run does not justify a global allocator change.
 - [x] Measure the signed-out native release after five seconds with empty data and settings on the same headless display. The GTK window used 98,512 KiB PSS with the default renderer and 53,135 KiB with Cairo before opening any Matrix account. The signed-in figures above additionally include account data, rendered room widgets and the test harness.
+- [x] Restore the minimized test window through the headless Wayland compositor with Alt+Escape. Verify eight consecutive minimize/restore cycles with a private virtual input seat.
 - [ ] Reduce typical-account steady-state memory and idle CPU to the provisional targets. Background PSS exceeds the 100 MB goal under both renderers. Attribute the remaining heap to SDK and GTK allocations before changing cache limits.
 - [x] Render Markdown headings and tables, use inline reply/edit controls, a reusable emoji palette, file highlighting and one sidebar menu. Publish cached thread messages before fetching additional history.
 - [x] Send a 60-line message with bubbles off, verify that the insertion cursor scrolls and the timeline reaches its bottom, edit the message inline and verify a thumbs-up reaction on the rendered message in a disposable room.
@@ -59,7 +60,10 @@
 - [x] Give browser SSO and password sign-in separate actions. Prompt newly signed-in accounts about recovery, expose account-specific sync and notification switches, and list verification devices in a scrollable picker.
 - [x] Create and reopen recovery through the GTK dialog on disposable Synapse. On a fresh device, recover with the saved key and decrypt a message sent before that device signed in. Run the full integration suite and verify a fresh-process restart.
 
-- [x] Give the native client a GNOME taskbar entry while syncing after close. Match the window to the installed desktop icon, keep its window mapped while minimized, and expose Quit Matrix as a desktop action. Verify repeated minimize and restore under Mutter.
+- [x] Separate Close from Minimize to tray in the native client. Expose Open Matrix and Quit Matrix through the GNOME AppIndicator host and install a PNG launcher icon.
+- [x] Publish the installed PNG and accessible name to the native tray host. Check the Matrix item in the GNOME Shell panel accessibility tree.
+- [x] Remove row hover shading, allow drag-copy across timeline events, and distinguish writer names and highlighted code in light, dark and high-contrast themes.
+- [x] Join consecutive messages from each sender, preserve individual message actions, add speaker tints and an outgoing color picker, and display file-type icons in both timeline layouts.
 
 ## Remaining verification
 

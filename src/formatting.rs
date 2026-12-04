@@ -161,13 +161,12 @@ fn highlighted_block(node: &NodeRef) -> Option<String> {
         let mut next = cursor;
         next.forward_to_tag_toggle(None::<&gtk::TextTag>);
         let text = glib::markup_escape_text(&cursor.text(&next));
-        if let Some(c) = color {
-            let channel = |x: f32| (x * 255.).round() as u8;
+        if let Some(c) = color
+            && !adw::StyleManager::default().is_high_contrast()
+        {
+            let [r, g, b] = readable_code_color(c, adw::StyleManager::default().is_dark());
             out.push_str(&format!(
-                "<span foreground=\"#{:02x}{:02x}{:02x}\">{text}</span>",
-                channel(c.red()),
-                channel(c.green()),
-                channel(c.blue())
+                "<span foreground=\"#{r:02x}{g:02x}{b:02x}\">{text}</span>"
             ));
         } else {
             out.push_str(&text);
@@ -176,6 +175,28 @@ fn highlighted_block(node: &NodeRef) -> Option<String> {
     }
     out.push_str("</tt>\n");
     Some(out)
+}
+// Account for the strongest bubble tint and attachment background allowed by the layout.
+fn readable_code_color(color: gtk::gdk::RGBA, dark: bool) -> [u8; 3] {
+    fn linear(channel: f32) -> f32 {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let bg = linear(if dark { 0.32 } else { 0.76 });
+    let target = if dark { 1.0 } else { 0.0 };
+    let mut rgb = [color.red(), color.green(), color.blue()];
+    loop {
+        let [r, g, b] = rgb.map(linear);
+        let fg = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.55 {
+            break;
+        }
+        rgb = rgb.map(|c| c + (target - c) * 0.12);
+    }
+    rgb.map(|c| (c * 255.).round() as u8)
 }
 fn append(node: NodeRef, output: &mut String, detect_links: bool) {
     if let Some(text) = node.as_text() {

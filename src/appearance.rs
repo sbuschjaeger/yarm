@@ -1,6 +1,52 @@
 use gtk::{glib, pango, prelude::*};
 use std::{cell::Cell, rc::Rc};
 
+pub const SPEAKERS: [&str; 8] = [
+    "#3584e4", "#219080", "#9141ac", "#dd8430", "#c25077", "#65a342", "#8472cb", "#249bb6",
+];
+
+fn bubble_colors(window: &gtk::ApplicationWindow, group: &adw::PreferencesGroup) {
+    let path = glib::user_config_dir().join("matrix-native-dev/bubble-color");
+    let color = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|v| gtk::gdk::RGBA::parse(v).ok())
+        .unwrap_or_else(|| gtk::gdk::RGBA::parse("#3584e4").unwrap());
+    let dialog = gtk::ColorDialog::builder().with_alpha(false).build();
+    let picker = gtk::ColorDialogButton::new(Some(dialog));
+    picker.set_rgba(&color);
+    picker.set_valign(gtk::Align::Center);
+    let row = adw::ActionRow::builder().title("My bubble color").build();
+    adw::prelude::ActionRowExt::add_suffix(&row, &picker);
+    adw::prelude::PreferencesGroupExt::add(group, &row);
+    let provider = gtk::CssProvider::new();
+    gtk::style_context_add_provider_for_display(
+        &gtk::prelude::WidgetExt::display(window),
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    let apply = move |own: &gtk::gdk::RGBA| {
+        let rule = |class: &str, tint: &str| {
+            format!(
+                "window:not(.classic-messages) .message-bubble.{class} {{ background-color: alpha({tint}, 0.16); border-color: alpha({tint}, 0.34); }}\n"
+            )
+        };
+        let mut css = rule("outgoing", &own.to_string());
+        for (index, tint) in SPEAKERS.iter().enumerate() {
+            css.push_str(&rule(&format!("speaker-{index}"), tint));
+        }
+        provider.load_from_string(&css);
+    };
+    apply(&color);
+    picker.connect_rgba_notify(move |picker| {
+        apply(&picker.rgba());
+        if let Err(e) = std::fs::create_dir_all(path.parent().unwrap())
+            .and_then(|_| std::fs::write(&path, picker.rgba().to_string()))
+        {
+            glib::g_warning!("matrix-native", "Could not save bubble color: {e}");
+        }
+    });
+}
+
 fn layout_switch(
     window: &gtk::ApplicationWindow,
     group: &adw::PreferencesGroup,
@@ -69,6 +115,7 @@ pub fn install(window: &gtk::ApplicationWindow, host: &gtk::Box) -> adw::SwitchR
         "classic-messages",
         false,
     );
+    bubble_colors(window, &group);
     let compact = layout_switch(
         window,
         &group,

@@ -141,3 +141,8 @@
 .classic-messages .message-line.new-sender { border-top: 1px solid alpha(@window_fg_color, 0.16); padding-top: 4px; }
 
 #timeline.reply-destination row:selected { box-shadow: inset 3px 0 @accent_bg_color; background-color: alpha(@accent_bg_color, 0.13); }
+
+#room-list-divider {
+  background: linear-gradient(to right, transparent 3px, alpha(currentColor, 0.18) 3px, alpha(currentColor, 0.18) 4px, transparent 4px);
+}
+#room-list-divider:hover { background-color: alpha(@accent_bg_color, 0.18); }

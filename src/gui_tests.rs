@@ -254,6 +254,34 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         "First room switch {:.1} ms",
         switch.elapsed().as_secs_f64() * 1000.
     );
+    if env::var_os("MATRIX_TEST_RESIZE").is_some() {
+        win.present();
+        win.fullscreen();
+        wait(|| win.is_fullscreen() && win.is_active() && win.width() == 1600)?;
+        let settle = Instant::now();
+        wait(|| settle.elapsed() > Duration::from_millis(800))?;
+        let handle = get("room-list-divider");
+        let bounds = handle.compute_bounds(&win).unwrap();
+        let x = (bounds.x() + bounds.width() / 2.) as i32;
+        let y = (bounds.y() + bounds.height() / 2.) as i32;
+        assert_eq!(
+            win.pick(x as f64, y as f64, gtk::PickFlags::DEFAULT),
+            Some(handle.clone())
+        );
+        let before = handle.parent().unwrap().width();
+        let mut pointer = std::process::Command::new("/usr/bin/python3")
+            .arg("tests/compositor.py")
+            .args([x, y, x + 120, y].map(|n| n.to_string()))
+            .spawn()?;
+        wait(|| pointer.try_wait().ok().flatten().is_some())?;
+        assert!(pointer.wait()?.success());
+        assert!(
+            handle.parent().unwrap().width() > before + 80,
+            "Divider did not resize"
+        );
+        win.unfullscreen();
+        wait(|| !win.is_fullscreen())?;
+    }
     let snapshot = |path: std::ffi::OsString| -> Result<(), backend::Failure> {
         let paintable = gtk::WidgetPaintable::new(Some(&win));
         let mut node = None;
@@ -624,6 +652,20 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         Ok(())
     };
     drop_room("@probe:localhost", "Personal", None)?;
+    let group = get("room-group-Personal");
+    widget(&group, "group-remove")
+        .unwrap()
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    assert!(widget(root, "room-group-Personal").is_none());
+    assert!(row_for("@probe:localhost").is_some());
+    group_name.set_text("Personal");
+    get("group-create")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    drop_room("@probe:localhost", "Personal", None)?;
     assert_eq!(row_for("@probe:localhost"), Some(1));
     selection.set_selected(0);
     rooms.emit_by_name::<()>("activate", &[&0u32]);
@@ -632,10 +674,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
     let edit = get("group-inline-rename")
         .downcast::<gtk::MenuButton>()
         .unwrap();
-    let field = edit
-        .popover()
-        .unwrap()
-        .child()
+    let field = widget(edit.popover().unwrap().upcast_ref(), "group-inline-name")
         .and_downcast::<gtk::Entry>()
         .unwrap();
     field.set_text("Research");

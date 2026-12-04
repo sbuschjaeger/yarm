@@ -148,6 +148,89 @@ pub(super) struct Sidebar {
     pub refresh: Rc<dyn Fn()>,
     pub forget: Rc<dyn Fn(&str)>,
 }
+fn install_resizer(pane: &adw::OverlaySplitView, side: &gtk::Box) {
+    let area = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    side.set_hexpand(true);
+    area.append(side);
+    let handle = gtk::Separator::new(gtk::Orientation::Vertical);
+    handle.set_can_target(true);
+    handle.set_width_request(8);
+    handle.set_widget_name("room-list-divider");
+    handle.set_cursor_from_name(Some("col-resize"));
+    handle.set_tooltip_text(Some("Drag to resize the room list"));
+    area.append(&handle);
+    pane.set_sidebar(Some(&area));
+    pane.set_sidebar_width_unit(adw::LengthUnit::Px);
+    pane.bind_property("collapsed", &handle, "visible")
+        .invert_boolean()
+        .sync_create()
+        .build();
+    let path = glib::user_config_dir().join("matrix-native-dev/room-list-width");
+    let width = Rc::new(std::cell::Cell::new(
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|w| (220..=16000).contains(w)),
+    ));
+    let apply = glib::clone!(
+        #[strong]
+        width,
+        move |pane: &adw::OverlaySplitView| {
+            let custom = width.get().filter(|_| !pane.is_collapsed());
+            pane.set_max_sidebar_width(f64::from(custom.unwrap_or(288)));
+            pane.set_sidebar_width_fraction(if custom.is_some() { 0.55 } else { 0.26 });
+        }
+    );
+    apply(pane);
+    pane.connect_collapsed_notify(apply.clone());
+    let start = Rc::new(std::cell::Cell::new(None));
+    let drag = gtk::GestureDrag::new();
+    drag.connect_drag_begin(glib::clone!(
+        #[strong]
+        start,
+        #[weak]
+        area,
+        move |drag, _, _| {
+            drag.set_state(gtk::EventSequenceState::Claimed);
+            start.set(
+                drag.current_event()
+                    .and_then(|e| e.position())
+                    .map(|(x, _)| (x, area.width())),
+            );
+        }
+    ));
+    drag.connect_drag_update(glib::clone!(
+        #[strong]
+        width,
+        #[weak]
+        pane,
+        move |drag, _, _| {
+            if let Some((x, initial)) = start.get()
+                && let Some((current, _)) = drag.current_event().and_then(|e| e.position())
+            {
+                let delta = if pane.direction() == gtk::TextDirection::Rtl {
+                    x - current
+                } else {
+                    current - x
+                };
+                width.set(Some(
+                    (initial + delta.round() as i32).clamp(220, (pane.width() * 55 / 100).max(220)),
+                ));
+                apply(&pane);
+            }
+        }
+    ));
+    drag.connect_drag_end(move |_, _, _| {
+        if let Some(w) = width.get()
+            && let Some(parent) = path.parent()
+        {
+            let _ =
+                std::fs::create_dir_all(parent).and_then(|_| std::fs::write(&path, w.to_string()));
+        }
+    });
+    handle.add_controller(drag);
+}
+
 pub(super) fn install(
     pane: &adw::OverlaySplitView,
     compact: &adw::SwitchRow,
@@ -249,7 +332,7 @@ pub(super) fn install(
             .vexpand(true)
             .build(),
     );
-    pane.set_sidebar(Some(&side));
+    install_resizer(pane, &side);
     let layout = Rc::new(RefCell::new(Layout::default()));
     let rows = Rc::new(RefCell::new(Vec::new()));
     state.borrow_mut().select_sidebar_room = Some(Rc::new(glib::clone!(
@@ -521,7 +604,7 @@ pub(super) fn install(
         line.append(&badge);
         let edit = gtk::MenuButton::builder()
             .icon_name("document-edit-symbolic")
-            .tooltip_text("Rename group")
+            .tooltip_text("Rename or remove group")
             .build();
         edit.add_css_class("flat");
         line.append(&edit);
@@ -619,7 +702,34 @@ pub(super) fn install(
                         .build();
                     input.set_widget_name("group-inline-name");
                     edit.set_widget_name("group-inline-rename");
-                    let pop = gtk::Popover::builder().child(&input).build();
+                    let options = gtk::Box::new(gtk::Orientation::Vertical, 6);
+                    options.append(&input);
+                    let remove = gtk::Button::with_label("Remove group");
+                    remove.set_widget_name("group-remove");
+                    remove.set_tooltip_text(Some("Move this group’s rooms to Ungrouped"));
+                    remove.add_css_class("destructive-action");
+                    options.append(&remove);
+                    let pop = gtk::Popover::builder().child(&options).build();
+                    remove.connect_clicked(glib::clone!(
+                        #[strong]
+                        layout,
+                        #[strong]
+                        save,
+                        #[strong]
+                        old,
+                        #[weak]
+                        pop,
+                        move |_| {
+                            let mut l = layout.borrow_mut();
+                            l.groups.retain(|g| g.name != old);
+                            for rooms in l.placements.values_mut() {
+                                rooms.retain(|_, (group, _)| *group != old);
+                            }
+                            drop(l);
+                            pop.popdown();
+                            save();
+                        }
+                    ));
                     edit.set_popover(Some(&pop));
                     input.connect_activate(glib::clone!(
                         #[strong]

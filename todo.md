@@ -2,6 +2,8 @@
 
 ## Verified
 
+- [x] Resize the room list by dragging its divider on a headless GNOME desktop. Remove a populated group in the GTK interface and verify its rooms remain available.
+
 - [x] Jump to the original message and open its thread in an encrypted direct chat. Highlight mentions in message text, provide a tab-free layout and import untagged conversations into People and Rooms.
 
 - [x] Reserve the outgoing bubble tint, divide speaker groups in classic mode, enlarge inline images on activation and close chat tabs with the middle button.

@@ -21,6 +21,65 @@ struct Layout {
     #[serde(default)]
     ungrouped_collapsed: bool,
 }
+async fn matrix_layout(
+    clients: Vec<matrix_sdk::Client>,
+) -> Result<Vec<(Room, String, i64)>, crate::backend::Failure> {
+    use matrix_sdk::ruma::events::{space::child::SpaceChildEventContent, tag::TagName};
+    let mut placements = Vec::new();
+    for client in clients {
+        let mut rooms = client.joined_rooms();
+        rooms.sort_by(|a, b| a.room_id().cmp(b.room_id()));
+        let mut spaces = BTreeMap::new();
+        for space in rooms.iter().filter(|r| r.is_space()) {
+            let mut children = Vec::new();
+            for raw in space
+                .get_state_events_static::<SpaceChildEventContent>()
+                .await?
+            {
+                let Ok(matrix_sdk::deserialized_responses::SyncOrStrippedState::Sync(
+                    matrix_sdk::ruma::events::SyncStateEvent::Original(event),
+                )) = raw.deserialize()
+                else {
+                    continue;
+                };
+                let content = event.content;
+                if !content.via.is_empty() {
+                    children.push((
+                        content.order.is_none(),
+                        content.order.clone(),
+                        event.state_key,
+                    ));
+                }
+            }
+            children.sort();
+            let name = room_name(space);
+            for (index, (_, _, id)) in children.into_iter().enumerate() {
+                spaces.entry(id).or_insert((name.clone(), index as i64));
+            }
+        }
+        for room in rooms {
+            let tags = room.tags().await?.unwrap_or_default();
+            let tag = tags.iter().find_map(|(tag, info)| {
+                let group = match tag {
+                    TagName::Favorite => "Favourites",
+                    TagName::LowPriority => "Low priority",
+                    TagName::User(_) => tag.display_name(),
+                    _ => return None,
+                };
+                Some((
+                    group.to_owned(),
+                    info.order
+                        .filter(|f| f.is_finite())
+                        .map_or(i64::MAX, |f| f.clamp(0., 1.).to_bits() as i64),
+                ))
+            });
+            if let Some((group, order)) = tag.or_else(|| spaces.remove(room.room_id())) {
+                placements.push((room, group, order));
+            }
+        }
+    }
+    Ok(placements)
+}
 impl Layout {
     fn compare(&self, a: &Room, b: &Room) -> std::cmp::Ordering {
         match self.sort {
@@ -683,6 +742,90 @@ pub(super) fn install(
                 });
                 save();
             }
+        }
+    ));
+    let import = gtk::Button::with_label("Import Element groups and order");
+    import.set_widget_name("import-room-layout");
+    import.set_tooltip_text(Some(
+        "Use synced room tags and spaces for rooms you haven’t arranged in YARM",
+    ));
+    tools.append(&import);
+    import.connect_clicked(glib::clone!(
+        #[strong]
+        state,
+        #[strong]
+        layout,
+        #[strong]
+        save,
+        #[strong]
+        sort,
+        #[strong]
+        runtime,
+        move |button| {
+            let clients = state
+                .borrow()
+                .accounts
+                .values()
+                .map(|(a, _)| a.client.clone())
+                .collect();
+            let job = runtime.spawn(matrix_layout(clients));
+            button.set_sensitive(false);
+            glib::spawn_future_local(glib::clone!(
+                #[strong]
+                layout,
+                #[strong]
+                save,
+                #[strong]
+                sort,
+                #[weak]
+                button,
+                async move {
+                    let result = job
+                        .await
+                        .map_err(crate::backend::Failure::from)
+                        .and_then(|r| r);
+                    let mut count = 0;
+                    let message = match result {
+                        Ok(placements) => {
+                            let mut l = layout.borrow_mut();
+                            for (room, name, order) in placements {
+                                if l.placements
+                                    .get(room.client().user_id().unwrap().as_str())
+                                    .is_some_and(|p| p.contains_key(room.room_id().as_str()))
+                                {
+                                    continue;
+                                }
+                                if !l.groups.iter().any(|g| g.name == name) {
+                                    l.groups.push(Group {
+                                        name: name.clone(),
+                                        collapsed: false,
+                                    });
+                                }
+                                l.place(&room, name, order);
+                                count += 1;
+                            }
+                            drop(l);
+                            if count > 0 {
+                                sort.set_selected(0);
+                                save();
+                            }
+                            if count == 0 {
+                                "No new tagged rooms or space memberships to import".to_owned()
+                            } else {
+                                format!("Imported {count} room placements")
+                            }
+                        }
+                        Err(e) => e.to_string(),
+                    };
+                    if let Some(toast) = button
+                        .ancestor(adw::ToastOverlay::static_type())
+                        .and_downcast::<adw::ToastOverlay>()
+                    {
+                        toast.add_toast(adw::Toast::new(&message));
+                    }
+                    button.set_sensitive(true);
+                }
+            ));
         }
     ));
     let dragging = Rc::new(RefCell::new(None::<Row>));

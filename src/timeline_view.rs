@@ -120,6 +120,24 @@ pub fn new(
                 move |label, url| {
                     if crate::conversations::is_matrix_link(url) {
                         if let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() {
+                            let row = obj.borrow::<Row>();
+                            if show_threads
+                                && let Some(event) = row.item.as_event()
+                                && let Some(root) = event.content().thread_root()
+                                && let Some(reply) = event.content().in_reply_to()
+                                && url
+                                    == row
+                                        .room
+                                        .room_id()
+                                        .matrix_to_event_uri(reply.event_id)
+                                        .to_string()
+                            {
+                                let _ = label.activate_action(
+                                    "win.open-thread",
+                                    Some(&root.as_str().to_variant()),
+                                );
+                                return glib::Propagation::Stop;
+                            }
                             let owner = obj
                                 .borrow::<Row>()
                                 .room
@@ -145,12 +163,51 @@ pub fn new(
             heading.append(&file_icon);
             heading.append(&label);
             row.append(&heading);
-            row.append(
-                &gtk::Picture::builder()
-                    .content_fit(gtk::ContentFit::Contain)
-                    .halign(gtk::Align::Start)
-                    .build(),
-            );
+            let picture = gtk::Picture::builder()
+                .content_fit(gtk::ContentFit::Contain)
+                .build();
+            let enlarge = gtk::Button::builder()
+                .child(&picture)
+                .halign(gtk::Align::Start)
+                .tooltip_text("Open full-size image")
+                .css_classes(["flat"])
+                .build();
+            enlarge.connect_clicked(glib::clone!(
+                #[weak]
+                item,
+                #[strong]
+                runtime,
+                move |button| {
+                    let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
+                        return;
+                    };
+                    let row = obj.borrow::<Row>();
+                    let Some((source, true)) = row.item.as_event().and_then(actions::attachment)
+                    else {
+                        return;
+                    };
+                    let Some(window) = button.root().and_downcast::<gtk::Window>() else {
+                        return;
+                    };
+                    let toast = button
+                        .ancestor(adw::ToastOverlay::static_type())
+                        .and_downcast::<adw::ToastOverlay>();
+                    let room = row.room.clone();
+                    let runtime = runtime.clone();
+                    glib::spawn_future_local(async move {
+                        if let Err(e) = view_image(room, source, runtime, &window).await
+                            && let Some(toast) = toast
+                        {
+                            toast.add_toast(adw::Toast::new(&e.to_string()));
+                        }
+                    });
+                }
+            ));
+            picture
+                .bind_property("visible", &enlarge, "visible")
+                .sync_create()
+                .build();
+            row.append(&enlarge);
             let replies = gtk::Button::builder().halign(gtk::Align::Start).build();
             replies.add_css_class("flat");
             replies.add_css_class("accent");
@@ -382,19 +439,29 @@ pub fn new(
         bound.bind(item, &label);
         let replies = widget.last_child().and_downcast::<gtk::Button>().unwrap();
         replies.set_visible(false);
-        if show_threads
-            && let Some(summary) = event.content().thread_summary()
-            && summary.num_replies > 0
-            && let Some(id) = event.event_id()
-        {
-            let n = summary.num_replies;
-            replies.set_label(&format!("{n} {}", if n == 1 { "reply" } else { "replies" }));
+        let thread = event
+            .content()
+            .thread_root()
+            .map(|root| (root, "Open thread".to_owned()))
+            .or_else(|| {
+                let n = event.content().thread_summary()?.num_replies;
+                (n > 0).then_some((
+                    event.event_id()?.to_owned(),
+                    format!(
+                        "Open thread · {n} {}",
+                        if n == 1 { "reply" } else { "replies" }
+                    ),
+                ))
+            });
+        if show_threads && let Some((id, title)) = thread {
+            replies.set_label(&title);
             replies.set_action_target_value(Some(&id.as_str().to_variant()));
             replies.set_action_name(Some("win.open-thread"));
             replies.set_visible(true);
         }
         let picture = replies
             .prev_sibling()
+            .and_then(|b| b.first_child())
             .and_downcast::<gtk::Picture>()
             .unwrap();
         picture.set_paintable(gdk::Paintable::NONE);

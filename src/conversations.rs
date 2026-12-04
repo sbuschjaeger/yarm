@@ -47,6 +47,7 @@ async fn perform(
     kind: &str,
     client: Client,
     input: &str,
+    invitees: Vec<matrix_sdk::ruma::OwnedUserId>,
     room: Option<Room>,
 ) -> Result<Change, Failure> {
     let selected = || room.clone().ok_or("Select a room first");
@@ -65,6 +66,7 @@ async fn perform(
             }
             let mut req = create_room::v3::Request::new();
             req.name = Some(input.into());
+            req.invite = invitees;
             req.preset = Some(create_room::v3::RoomPreset::PrivateChat);
             req.initial_state.push(
                 InitialStateEvent::with_empty_state_key(
@@ -177,7 +179,7 @@ impl Controls {
         body.set_margin_end(18);
         body.set_margin_top(18);
         body.set_margin_bottom(18);
-        let picker = matches!(kind, "join" | "dm");
+        let picker = matches!(kind, "join" | "dm" | "invite");
         let close: Rc<dyn Fn()> = if picker {
             let Some(overlay) = self.overlay.upgrade() else {
                 return;
@@ -269,7 +271,7 @@ impl Controls {
             .placeholder_text(match kind {
                 "create" => "Room name",
                 "join" => "Room ID, alias or Matrix link",
-                _ => "@user:server",
+                _ => "Name, @user:server, server or #room-tag",
             })
             .build();
         entry.set_widget_name("conversation-input");
@@ -290,6 +292,81 @@ impl Controls {
                 kind,
                 self.runtime.clone(),
             );
+        }
+        let recipients = Rc::new(RefCell::new(Vec::<matrix_sdk::ruma::OwnedUserId>::new()));
+        let person = gtk::Entry::builder()
+            .placeholder_text("Name, Matrix ID, server or #room-tag")
+            .build();
+        if kind == "create" {
+            let section = gtk::Expander::builder()
+                .label("Invite people (optional)")
+                .build();
+            section.set_widget_name("create-invite-people");
+            person.set_widget_name("create-invite-query");
+            let people = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            section.set_child(Some(&people));
+            body.append(&section);
+            people.append(&person);
+            directory::install(
+                &people,
+                &accounts,
+                &person,
+                &clients,
+                current.clone(),
+                "create",
+                self.runtime.clone(),
+            );
+            let chips = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            let add = gtk::Button::with_label("Add to invitation list");
+            people.append(&add);
+            people.append(&chips);
+            add.connect_clicked(glib::clone!(
+                #[strong]
+                recipients,
+                #[strong]
+                person,
+                #[strong]
+                chips,
+                move |_| {
+                    let Ok(id) = UserId::parse(person.text().trim()) else {
+                        person.set_placeholder_text(Some(
+                            "Select a search result or enter a full Matrix ID",
+                        ));
+                        person.grab_focus();
+                        return;
+                    };
+                    if !recipients.borrow().contains(&id) {
+                        recipients.borrow_mut().push(id.clone());
+                        let chip = gtk::Button::with_label(&format!("{id}  ×"));
+                        chip.set_tooltip_text(Some("Remove invitee"));
+                        chip.connect_clicked(glib::clone!(
+                            #[weak]
+                            chips,
+                            #[strong]
+                            recipients,
+                            move |button| {
+                                recipients.borrow_mut().retain(|other| other != &id);
+                                chips.remove(button);
+                            }
+                        ));
+                        chips.append(&chip);
+                    }
+                    person.set_text("");
+                }
+            ));
+            accounts.connect_selected_notify(glib::clone!(
+                #[strong]
+                recipients,
+                #[strong]
+                person,
+                move |_| {
+                    recipients.borrow_mut().clear();
+                    person.set_text("");
+                    while let Some(child) = chips.first_child() {
+                        chips.remove(&child);
+                    }
+                }
+            ));
         }
         let pending = gtk::DropDown::from_strings(&[]);
         pending.set_visible(invitations);
@@ -353,6 +430,10 @@ impl Controls {
                 #[strong]
                 pending,
                 #[strong]
+                recipients,
+                #[strong]
+                person,
+                #[strong]
                 invited,
                 #[strong]
                 entry,
@@ -381,12 +462,24 @@ impl Controls {
                         return;
                     }
                     let input = entry.text().trim().to_owned();
+                    let mut invitees = recipients.borrow().clone();
+                    if op == "create" && !person.text().trim().is_empty() {
+                        let Ok(id) = UserId::parse(person.text().trim()) else {
+                            error.set_text(
+                                "Choose an invitee from the results or enter a full Matrix ID",
+                            );
+                            return;
+                        };
+                        if !invitees.contains(&id) {
+                            invitees.push(id);
+                        }
+                    }
                     body.set_sensitive(false);
                     let controls = controls.clone();
                     let owner = client.user_id().unwrap().to_string();
                     let job = controls
                         .runtime
-                        .spawn(async move { perform(op, client, &input, room).await });
+                        .spawn(async move { perform(op, client, &input, invitees, room).await });
                     let close = close.clone();
                     glib::spawn_future_local(async move {
                         let result = job.await.map_err(Failure::from).and_then(|r| r);

@@ -2,6 +2,10 @@
 
 ## Verified
 
+- [x] Reserve the outgoing bubble tint, divide speaker groups in classic mode, enlarge inline images on activation and close chat tabs with the middle button.
+- [x] Expose thread navigation beside replies, search invitees by name, server or room tag, and invite multiple people while creating a private encrypted room.
+- [x] Import synced Matrix room tags, spaces and room order into local placements while preserving existing manual placements.
+
 - [x] Build GTK, GtkSourceView, libspelling and Matrix Rust SDK 0.20 together. Run conventional sync, local search and focused history against disposable Synapse.
 - [x] Sign in two accounts sharing a room, select each identity separately, keep account-specific drafts, supersede a stale search and route a notification action to a historical event. Verify a GTK-composed message arrives on a separate client.
 - [x] Restore the remembered device ID and cached room with a private Secret Service and encrypted SQLite. Complete SAS comparison on two independent SDK devices, enable and recover a backup, and receive a decrypted message.

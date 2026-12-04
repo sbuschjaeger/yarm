@@ -272,6 +272,18 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
     if env::var_os("MATRIX_TEST_DRAG_COPY").is_some() {
         win.present();
         wait(|| messages.is_mapped())?;
+        get("import-room-layout")
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        wait(|| {
+            (0..model.n_items()).any(|i| {
+                model
+                    .item(i)
+                    .and_downcast::<gtk::StringObject>()
+                    .is_some_and(|s| s.string().ends_with("Research"))
+            })
+        })?;
         check_timeline_copy(&win, &messages, false)?;
         if let Some(path) = env::var_os("MATRIX_TEST_DARK_SCREENSHOT") {
             get("color-scheme")
@@ -1413,7 +1425,7 @@ fn conversation_flows(
                     .ok_or("Missing identity")?,
             );
             let entry = get("conversation-input").downcast::<gtk::Entry>().unwrap();
-            if kind == "dm" && input == "@peer:localhost" {
+            if matches!(kind, "dm" | "invite") && input == "@peer:localhost" {
                 entry.set_text("peer");
                 let results = get("directory-results");
                 let key = format!("directory-result-{input}");
@@ -1439,6 +1451,21 @@ fn conversation_flows(
                     assert_eq!(entry.text(), room);
                 }
                 entry.set_text(input);
+            }
+            if kind == "create" && input == "Project handoff" {
+                get("create-invite-people")
+                    .downcast::<gtk::Expander>()
+                    .unwrap()
+                    .set_expanded(true);
+                let search = get("create-invite-query").downcast::<gtk::Entry>().unwrap();
+                search.set_text("localhost");
+                let results = get("directory-results");
+                wait(|| widget(&results, "directory-result-@peer:localhost").is_some())?;
+                widget(&results, "directory-result-@peer:localhost")
+                    .unwrap()
+                    .downcast::<gtk::Button>()
+                    .unwrap()
+                    .emit_clicked();
             }
             let button = get(&format!("conversation-{submit}"))
                 .downcast::<gtk::Button>()
@@ -1580,7 +1607,6 @@ fn conversation_flows(
     run("dm", probe, peer, "dm")?;
     exercise_long_message(editor, get)?;
     run("create", probe, "Project handoff", "create")?;
-    run("invite", probe, peer, "invite")?;
     wait(|| banner.is_visible())?;
     run("invitations", peer, "", "decline")?;
     wait(|| !banner.is_visible())?;
@@ -1604,7 +1630,7 @@ fn check_timeline_copy(
         w: &gtk::Widget,
         list: &gtk::ListView,
         win: &gtk::Window,
-        rows: &mut Vec<(i32, i32, String)>,
+        rows: &mut Vec<(i32, i32, gtk::Label)>,
     ) {
         if let Some(label) = w.downcast_ref::<gtk::Label>()
             && label.is_selectable()
@@ -1615,11 +1641,7 @@ fn check_timeline_copy(
             && bounds.y() + bounds.height() < list.height() as f32
             && let Some(bounds) = label.compute_bounds(win)
         {
-            rows.push((
-                bounds.x() as i32 + 1,
-                bounds.y() as i32 + 5,
-                label.text().to_string(),
-            ));
+            rows.push((bounds.x() as i32 + 1, bounds.y() as i32 + 5, label.clone()));
         }
         let mut child = w.first_child();
         while let Some(node) = child {
@@ -1635,32 +1657,42 @@ fn check_timeline_copy(
     wait(|| {
         rows.clear();
         collect(list.upcast_ref(), list, win, &mut rows);
-        rows.len() >= 3
+        rows.len() >= 5
     })?;
     rows.sort_by_key(|row| row.1);
-    let [first, middle, last, ..] = &rows[..] else {
-        return Err("Need three visible timeline messages".into());
-    };
-    let endpoints = if reverse {
-        [last.0 + 20, last.1, first.0, first.1]
-    } else {
-        [first.0, first.1, last.0 + 20, last.1]
-    };
-    list.clipboard().set_text("");
-    let mut probe = std::process::Command::new("/usr/bin/python3")
-        .arg("tests/compositor.py")
-        .args(endpoints.map(|n| n.to_string()))
-        .spawn()?;
-    wait(|| probe.try_wait().ok().flatten().is_some())?;
-    assert!(probe.wait()?.success());
-    let text = glib::MainContext::default()
-        .block_on(list.clipboard().read_text_future())?
-        .unwrap_or_default();
-    assert!(
-        text.contains(middle.2.as_str()) && text.contains('\n'),
-        "Expected copied middle message {:?}, got {:?}",
-        middle.2,
-        text
-    );
+    for chunk in [0..3, 2..5] {
+        let [first, middle, last] = &rows[chunk.clone()] else {
+            unreachable!()
+        };
+        let endpoints = if reverse {
+            [last.0 + 20, last.1, first.0, first.1]
+        } else {
+            [first.0, first.1, last.0 + 20, last.1]
+        };
+        list.clipboard().set_text("");
+        let mut probe = std::process::Command::new("/usr/bin/python3")
+            .arg("tests/compositor.py")
+            .args(endpoints.map(|n| n.to_string()))
+            .spawn()?;
+        wait(|| probe.try_wait().ok().flatten().is_some())?;
+        assert!(probe.wait()?.success());
+        let text = glib::MainContext::default()
+            .block_on(list.clipboard().read_text_future())?
+            .unwrap_or_default();
+        assert!(
+            text.contains(middle.2.text().as_str()) && text.contains('\n'),
+            "Incomplete clipboard: {text:?}"
+        );
+        if chunk.start > 0 {
+            let previous = &rows[1].2;
+            assert!(previous.selection_bounds().is_none());
+            assert!(
+                previous
+                    .attributes()
+                    .is_none_or(|a| a.attributes().is_empty()),
+                "Previous message still has selection styling"
+            );
+        }
+    }
     Ok(())
 }

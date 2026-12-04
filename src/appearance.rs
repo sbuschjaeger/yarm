@@ -32,6 +32,19 @@ fn bubble_colors(window: &gtk::ApplicationWindow, group: &adw::PreferencesGroup)
         };
         let mut css = rule("outgoing", &own.to_string());
         for (index, tint) in SPEAKERS.iter().enumerate() {
+            let candidate = gtk::gdk::RGBA::parse(*tint).unwrap();
+            let distance = (candidate.red() - own.red()).powi(2)
+                + (candidate.green() - own.green()).powi(2)
+                + (candidate.blue() - own.blue()).powi(2);
+            let tint = if distance < 0.12 {
+                if own.red() > own.blue() {
+                    "#386eb8"
+                } else {
+                    "#bd7038"
+                }
+            } else {
+                tint
+            };
             css.push_str(&rule(&format!("speaker-{index}"), tint));
         }
         provider.load_from_string(&css);

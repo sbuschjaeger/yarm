@@ -27,3 +27,9 @@ For LanguageTool Premium, open **Preferences → Composer → Grammar**, enable 
 Drop a room on the upper or lower half of another room to place it before or after that room. Dragging selects manual ordering. Click any group heading, including **Ungrouped**, to collapse or expand it.
 
 The composer supports Markdown headings, tables, lists, quotations, links and inline or fenced code. Add a language after the opening triple backticks (for example, `rust` or `python`) for syntax highlighting. Unknown languages and blocks over 8 KiB use plain monospace. Use the ellipsis beside a message to reply or edit in the composer, react with an emoji, or delete your own message. Attachments have a highlighted card and a download button in both timeline styles. Under **Preferences → Composer**, choose whether sending jumps to the bottom and whether new messages always scroll a live chat. Historical views have compact controls in the room header for later messages and returning to live chat.
+
+Choose **Import Element groups and order** in the room-list menu to copy synced favourites, low-priority rooms, custom room tags and joined spaces into YARM. The import fills rooms you have yet to arrange and enables manual order. Each room has one position in YARM, so a tag takes precedence over a space. Nested spaces appear as flat groups. Element settings stored only on another device must be recreated locally.
+
+In **Invite someone** or **Create a private room → Invite people (optional)**, search by display name, part of a Matrix ID, or server. Enter `#tag` to find known members of rooms with a matching Matrix room tag. Select a person from the results. When creating a room, use **Add to invitation list** to include several people before choosing **Create**.
+
+Click an inline image to open its full-size viewer. Choose **Open thread** on a threaded message to read its conversation in the thread pane. Middle-click a chat tab to close it.

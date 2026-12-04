@@ -28,7 +28,8 @@ impl Selection {
 
     pub fn unbind(&self, item: &gtk::ListItem) {
         if let Some(label) = self.0.labels.borrow_mut().remove(item) {
-            label.set_attributes(None);
+            label.select_region(0, 0);
+            label.set_attributes(Some(&pango::AttrList::new()));
         }
     }
 
@@ -50,7 +51,7 @@ impl Selection {
 
     fn paint(&self, index: u32, label: &gtk::Label) {
         let Some(range) = self.slice(index, &label.text()) else {
-            label.set_attributes(None);
+            label.set_attributes(Some(&pango::AttrList::new()));
             return;
         };
         let attrs = pango::AttrList::new();
@@ -172,6 +173,11 @@ impl Selection {
                         let anchor = inside.then(|| pos(true)).flatten();
                         pressed.set(anchor.is_some());
                         s.0.anchor.set(anchor);
+                        for label in s.0.labels.borrow().values() {
+                            if label.selection_bounds().is_some() {
+                                label.select_region(0, 0);
+                            }
+                        }
                         if s.0.end.take().is_some() {
                             s.refresh();
                         }

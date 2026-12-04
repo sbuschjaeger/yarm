@@ -24,6 +24,16 @@ pub(super) fn install(
     body.append(&scroll);
     let clients = clients.to_vec();
     let revision = Rc::new(std::cell::Cell::new(0u64));
+    let pending = Rc::new(RefCell::new(None::<tokio::task::AbortHandle>));
+    entry.add_weak_ref_notify_local(glib::clone!(
+        #[strong]
+        pending,
+        move || {
+            if let Some(task) = pending.take() {
+                task.abort();
+            }
+        }
+    ));
     let refresh = Rc::new(glib::clone!(
         #[weak]
         list,
@@ -32,6 +42,9 @@ pub(super) fn install(
         #[weak]
         accounts,
         move || {
+            if let Some(task) = pending.take() {
+                task.abort();
+            }
             let version = revision.get() + 1;
             revision.set(version);
             list.remove_all();
@@ -44,7 +57,7 @@ pub(super) fn install(
             for r in client.joined_rooms() {
                 if kind == "join" {
                     local.insert(r.room_id().to_string(), room_name(&r));
-                } else {
+                } else if kind == "dm" {
                     for target in r.direct_targets() {
                         if let Ok(id) = matrix_sdk::ruma::OwnedUserId::try_from(target) {
                             local.insert(id.to_string(), room_name(&r));
@@ -63,6 +76,7 @@ pub(super) fn install(
             let entry = entry.downgrade();
             let runtime = runtime.clone();
             let revision = revision.clone();
+            let pending = pending.clone();
             glib::spawn_future_local(async move {
                 glib::timeout_future(std::time::Duration::from_millis(220)).await;
                 if revision.get() != version || list.upgrade().is_none() {
@@ -80,22 +94,40 @@ pub(super) fn install(
                             found.insert(r.room_id.to_string(),name);
                         }
                     }
-                } else if query.is_empty() {
-                    let room = room.or_else(|| client.joined_rooms().into_iter().next());
-                    if let Some(room) = room && let Ok(members) = room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await {
-                        for m in members.iter().filter(|m| Some(m.user_id()) != client.user_id()).take(30) {
-                            found.insert(m.user_id().to_string(), m.name().to_owned());
-                        }
+                } else {
+                    let mut excluded = std::collections::BTreeSet::new();
+                    if kind=="invite" && let Some(room) = &room && let Ok(members) = room.members_no_sync(matrix_sdk::RoomMemberships::JOIN | matrix_sdk::RoomMemberships::INVITE).await {
+                        excluded.extend(members.into_iter().map(|m|m.user_id().to_string()));
                     }
-                } else if let Ok(reply) = client.search_users(&query,20).await {
-                    for u in reply.results {
-                        if Some(u.user_id.as_ref()) != client.user_id() {
-                            found.insert(u.user_id.to_string(),u.display_name.unwrap_or_else(|| u.user_id.localpart().to_owned()));
+                    let lower = query.to_lowercase();
+                    let tag = lower.strip_prefix('#');
+                    let rooms = if query.is_empty() && kind == "dm" {
+                        room.or_else(|| client.joined_rooms().into_iter().next()).into_iter().collect()
+                    } else { client.joined_rooms() };
+                    for room in rooms {
+                        if let Some(tag) = tag && !room.tags().await.ok().flatten().is_some_and(|tags|
+                            tags.keys().any(|t|t.display_name().to_lowercase().contains(tag))) {continue}
+                        if let Ok(members) = room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await {
+                            for member in members {
+                                let id=member.user_id().to_string();
+                                if !excluded.contains(&id) && Some(member.user_id())!=client.user_id() && (tag.is_some() || id.to_lowercase().contains(&lower) || member.name().to_lowercase().contains(&lower)) {
+                                    found.insert(id,member.name().to_owned());
+                                }
+                            }
+                        }
+                        if found.len() >= 48 { break }
+                    }
+                    if !query.is_empty() && tag.is_none() && let Ok(reply) = client.search_users(&query,20).await {
+                        for u in reply.results {
+                            if Some(u.user_id.as_ref()) != client.user_id() && !excluded.contains(u.user_id.as_str()) {
+                                found.insert(u.user_id.to_string(),u.display_name.unwrap_or_else(|| u.user_id.localpart().to_owned()));
+                            }
                         }
                     }
                 }
                 found
             });
+                pending.replace(Some(job.abort_handle()));
                 if let Ok(found) = job.await
                     && revision.get() == version
                     && let (Some(list), Some(entry)) = (list.upgrade(), entry.upgrade())

@@ -100,6 +100,8 @@ def run(executable, args, demo=False):
             api(base, f"rooms/{room}/invite", {"user_id": "@peer:localhost"}, token)
             api(base, f"rooms/{room}/join", {}, peer)
             if os.environ.get("MATRIX_TEST_DRAG_COPY"):
+                api(base, f"user/@probe:localhost/rooms/{room}/tags/u.Research",
+                    {"order": 0.25}, token, "PUT")
                 for seq in range(5):
                     api(base, f"rooms/{room}/send/m.room.message/drag-{seq}",
                         dict(msgtype="m.text", body=f"Selectable café message {seq}"), peer, "PUT")

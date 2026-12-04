@@ -136,6 +136,20 @@ impl Chats {
                 tab,
                 move |_| chats.close(&tab)
             ));
+            let middle = gtk::GestureClick::new();
+            middle.set_button(2);
+            middle.set_propagation_phase(gtk::PropagationPhase::Capture);
+            middle.connect_released(glib::clone!(
+                #[strong(rename_to=chats)]
+                self,
+                #[weak]
+                tab,
+                move |gesture, _, _, _| {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    chats.close(&tab);
+                }
+            ));
+            tab.add_controller(middle);
             self.tabs.append(&tab);
             entries.push((room.clone(), tab.clone()));
             tab

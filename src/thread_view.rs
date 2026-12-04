@@ -293,6 +293,7 @@ impl ThreadView {
             id.clone(),
         );
         if self.state.borrow().active.as_ref() == Some(&key) {
+            self.split.set_show_sidebar(true);
             self.entry.grab_focus();
             return;
         }

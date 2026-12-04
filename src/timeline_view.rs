@@ -121,30 +121,28 @@ pub fn new(
                     if crate::conversations::is_matrix_link(url) {
                         if let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() {
                             let row = obj.borrow::<Row>();
-                            if show_threads
-                                && let Some(event) = row.item.as_event()
-                                && let Some(root) = event.content().thread_root()
+                            if let Some(event) = row.item.as_event()
                                 && let Some(reply) = event.content().in_reply_to()
                                 && url
                                     == row
                                         .room
                                         .room_id()
-                                        .matrix_to_event_uri(reply.event_id)
+                                        .matrix_to_event_uri(reply.event_id.clone())
                                         .to_string()
                             {
-                                let _ = label.activate_action(
-                                    "win.open-thread",
-                                    Some(&root.as_str().to_variant()),
-                                );
+                                let (action, target) = if show_threads
+                                    && let Some(root) = event.content().thread_root()
+                                {
+                                    ("win.open-thread", root.as_str().to_variant())
+                                } else {
+                                    ("win.jump-to-reply", reply.event_id.as_str().to_variant())
+                                };
+                                drop(row);
+                                let _ = label.activate_action(action, Some(&target));
                                 return glib::Propagation::Stop;
                             }
-                            let owner = obj
-                                .borrow::<Row>()
-                                .room
-                                .client()
-                                .user_id()
-                                .unwrap()
-                                .to_string();
+                            let owner = row.room.client().user_id().unwrap().to_string();
+                            drop(row);
                             let _ = label.activate_action(
                                 "win.matrix-link",
                                 Some(&(owner, url).to_variant()),
@@ -457,6 +455,11 @@ pub fn new(
             replies.set_label(&title);
             replies.set_action_target_value(Some(&id.as_str().to_variant()));
             replies.set_action_name(Some("win.open-thread"));
+            replies.set_visible(true);
+        } else if let Some(reply) = event.content().in_reply_to() {
+            replies.set_label("Go to original message");
+            replies.set_action_target_value(Some(&reply.event_id.as_str().to_variant()));
+            replies.set_action_name(Some("win.jump-to-reply"));
             replies.set_visible(true);
         }
         let picture = replies

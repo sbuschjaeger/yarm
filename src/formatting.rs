@@ -8,6 +8,30 @@ fn allowed(url: &str) -> bool {
 fn anchor(url: &str) -> String {
     format!("<a href=\"{}\">", glib::markup_escape_text(url))
 }
+fn mention_text(text: &str) -> String {
+    static TOKENS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[@#][\p{L}\p{N}_=+./-]+(?::[\w.-]+(?::[0-9]+)?)?").unwrap()
+    });
+    let mut out = String::new();
+    let mut last = 0;
+    for m in TOKENS.find_iter(text) {
+        if text[..m.start()]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let token = m.as_str().trim_end_matches(['.', '/']);
+        out.push_str(&glib::markup_escape_text(&text[last..m.start()]));
+        out.push_str("<b><u>");
+        out.push_str(&glib::markup_escape_text(token));
+        out.push_str("</u></b>");
+        last = m.start() + token.len();
+    }
+    out.push_str(&glib::markup_escape_text(&text[last..]));
+    out
+}
 pub fn plain(text: &str) -> String {
     static LINKS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"(?i)\b(?:https?://|matrix:)[^\s<>"']+"#).unwrap()
@@ -23,14 +47,14 @@ pub fn plain(text: &str) -> String {
         let trailing = url.len() - url.trim_end_matches(')').len();
         url = &url[..url.len() - unmatched.min(trailing)];
         if allowed(url) {
-            out.push_str(&glib::markup_escape_text(&text[last..m.start()]));
+            out.push_str(&mention_text(&text[last..m.start()]));
             out.push_str(&anchor(url));
             out.push_str(&glib::markup_escape_text(url));
             out.push_str("</a>");
             last = m.start() + url.len();
         }
     }
-    out.push_str(&glib::markup_escape_text(&text[last..]));
+    out.push_str(&mention_text(&text[last..]));
     out
 }
 fn table(node: NodeRef, out: &mut String) {
@@ -325,6 +349,15 @@ pub fn markup(html: &str) -> String {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn highlights_chat_mentions_in_text_only() {
+        assert_eq!(
+            super::plain("@room @alice:example.org #news. a@b.com"),
+            "<b><u>@room</u></b> <b><u>@alice:example.org</u></b> <b><u>#news</u></b>. a@b.com"
+        );
+        assert_eq!(super::markup("<code>@room</code>"), "<tt>@room</tt>");
+    }
+
     #[test]
     fn link_destinations_and_punctuation() {
         assert_eq!(

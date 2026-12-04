@@ -531,6 +531,11 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
     rooms.emit_by_name::<()>("activate", &[&row_for("@peer:localhost").unwrap()]);
     assert_eq!(buffer.char_count(), 0);
     let tabs = get("chat-tabs");
+    let use_tabs = get("use-chat-tabs").downcast::<adw::SwitchRow>().unwrap();
+    use_tabs.set_active(false);
+    assert!(!tabs.is_visible());
+    use_tabs.set_active(true);
+    assert!(tabs.is_visible());
     tabs.first_child()
         .unwrap()
         .first_child()
@@ -1600,11 +1605,41 @@ fn conversation_flows(
         false
     }
     wait(|| has_excerpt(&timeline))?;
+    fn original_button(w: &gtk::Widget) -> Option<gtk::Button> {
+        if let Some(b) = w.downcast_ref::<gtk::Button>()
+            && b.is_visible()
+            && b.action_name().as_deref() == Some("win.jump-to-reply")
+        {
+            return Some(b.clone());
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            if let Some(b) = original_button(&c) {
+                return Some(b);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+    let original = original_button(&timeline).expect("direct chat reply navigation");
+    let target = original.action_target_value().unwrap();
+    original.emit_clicked();
+    wait(|| list.model().unwrap().is_selected(last))?;
+    gtk::prelude::WidgetExt::activate_action(win, "win.open-thread", Some(&target))?;
+    wait(|| get("thread-send").is_sensitive() && get("thread-messages").is_mapped())?;
+    get("thread-close")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
     linked(&timeline)
         .unwrap()
         .emit_by_name::<bool>("activate-link", &[&link]);
     wait(|| details.text().contains(fixture.as_str()) && get("history-forward").is_sensitive())?;
     run("dm", probe, peer, "dm")?;
+    let import = get("import-room-layout").downcast::<gtk::Button>().unwrap();
+    import.emit_clicked();
+    wait(|| import.is_sensitive())?;
+    assert!(widget(win.upcast_ref(), "room-group-People").is_some());
     exercise_long_message(editor, get)?;
     run("create", probe, "Project handoff", "create")?;
     wait(|| banner.is_visible())?;

@@ -66,7 +66,7 @@ impl Chats {
         let id = room.room_id().to_string();
         self.workspace
             .change(room.client().user_id().unwrap().as_str(), |s| {
-                if !s.tabs.contains(&id) {
+                if self.bar.get_visible() && !s.tabs.contains(&id) {
                     s.tabs.push(id.clone());
                 }
                 s.active = Some(id);
@@ -74,6 +74,9 @@ impl Chats {
             });
     }
     pub fn add(&self, room: &Room, active: bool) {
+        if active && !self.bar.get_visible() {
+            return;
+        }
         let mut entries = self.entries.borrow_mut();
         let mut existing = None;
         for (r, tab) in entries.iter() {
@@ -191,6 +194,10 @@ impl Chats {
                     }
                 }
             ));
+            self.bar
+                .bind_property("visible", &action, "enabled")
+                .sync_create()
+                .build();
             window.add_action(&action);
             app.set_accels_for_action(&format!("win.{name}"), &[shortcut]);
         }

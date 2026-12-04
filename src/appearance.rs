@@ -103,7 +103,10 @@ fn layout_switch(
     row
 }
 
-pub fn install(window: &gtk::ApplicationWindow, host: &gtk::Box) -> adw::SwitchRow {
+pub fn install(
+    window: &gtk::ApplicationWindow,
+    host: &gtk::Box,
+) -> (adw::SwitchRow, adw::SwitchRow) {
     let settings = gtk::Settings::for_display(&gtk::prelude::WidgetExt::display(window));
     let current = || {
         pango::FontDescription::from_string(
@@ -126,6 +129,15 @@ pub fn install(window: &gtk::ApplicationWindow, host: &gtk::Box) -> adw::SwitchR
         "Show message bubbles",
         true,
         "classic-messages",
+        false,
+    );
+    let tabs = layout_switch(
+        window,
+        &group,
+        "use-chat-tabs",
+        "Use chat tabs",
+        true,
+        "single-chat",
         false,
     );
     bubble_colors(window, &group);
@@ -286,5 +298,5 @@ pub fn install(window: &gtk::ApplicationWindow, host: &gtk::Box) -> adw::SwitchR
         app.set_accels_for_action(&format!("app.{name}"), keys);
         app.add_action(&action);
     }
-    compact
+    (compact, tabs)
 }

@@ -1177,8 +1177,68 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     decoration.connect_gtk_decoration_layout_notify(sync_decoration);
     titlebar.pack_start(&find);
     window.set_titlebar(Some(&titlebar));
-    let compact = appearance::install(&window, &appearance);
+    let (compact, tabs) = appearance::install(&window, &appearance);
+    tabs.bind_property("active", &chats.bar, "visible")
+        .sync_create()
+        .build();
+    tabs.connect_active_notify(glib::clone!(
+        #[strong]
+        state,
+        #[strong]
+        chats,
+        move |tabs| {
+            if tabs.is_active()
+                && let Some((_, room)) = &state.borrow().selected
+            {
+                chats.select(room);
+            }
+        }
+    ));
     chats.install_shortcuts(&window);
+    let jump = gtk::gio::SimpleAction::new("jump-to-reply", Some(glib::VariantTy::STRING));
+    jump.connect_activate(glib::clone!(
+        #[strong]
+        state,
+        #[strong]
+        list,
+        #[strong]
+        thread,
+        #[strong]
+        open,
+        move |_, target| {
+            let Some(id) = target
+                .and_then(|v| v.str())
+                .and_then(|v| v.parse::<matrix_sdk::ruma::OwnedEventId>().ok())
+            else {
+                return;
+            };
+            let s = state.borrow();
+            let Some((_, room)) = s.selected.clone() else {
+                return;
+            };
+            let index = s
+                .events
+                .iter()
+                .position(|item| item.as_event().and_then(|e| e.event_id()) == Some(id.as_ref()));
+            drop(s);
+            if let Some(index) = index {
+                thread.close();
+                list.scroll_to(
+                    index as u32,
+                    gtk::ListScrollFlags::FOCUS | gtk::ListScrollFlags::SELECT,
+                    None,
+                );
+                list.add_css_class("reply-destination");
+                let list = list.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
+                    list.remove_css_class("reply-destination")
+                });
+            } else {
+                open(room, Some(backend::Focus::Event(id)));
+            }
+        }
+    ));
+    window.add_action(&jump);
     let show_thread = gtk::gio::SimpleAction::new("open-thread", Some(glib::VariantTy::STRING));
     show_thread.connect_activate(glib::clone!(
         #[strong]

@@ -2,6 +2,8 @@
 
 ## Verified
 
+- [x] Jump to the original message and open its thread in an encrypted direct chat. Highlight mentions in message text, provide a tab-free layout and import untagged conversations into People and Rooms.
+
 - [x] Reserve the outgoing bubble tint, divide speaker groups in classic mode, enlarge inline images on activation and close chat tabs with the middle button.
 - [x] Expose thread navigation beside replies, search invitees by name, server or room tag, and invite multiple people while creating a private encrypted room.
 - [x] Import synced Matrix room tags, spaces and room order into local placements while preserving existing manual placements.

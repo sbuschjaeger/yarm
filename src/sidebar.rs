@@ -57,7 +57,8 @@ async fn matrix_layout(
                 spaces.entry(id).or_insert((name.clone(), index as i64));
             }
         }
-        for room in rooms {
+        rooms.sort_by_key(|r| std::cmp::Reverse(r.recency_stamp()));
+        for (recency, room) in rooms.into_iter().enumerate() {
             let tags = room.tags().await?.unwrap_or_default();
             let tag = tags.iter().find_map(|(tag, info)| {
                 let group = match tag {
@@ -73,9 +74,19 @@ async fn matrix_layout(
                         .map_or(i64::MAX, |f| f.clamp(0., 1.).to_bits() as i64),
                 ))
             });
-            if let Some((group, order)) = tag.or_else(|| spaces.remove(room.room_id())) {
-                placements.push((room, group, order));
-            }
+            let (group, order) = match tag.or_else(|| spaces.remove(room.room_id())) {
+                Some(placement) => placement,
+                None if room.is_space() => continue,
+                None => {
+                    let group = if room.is_direct().await? {
+                        "People"
+                    } else {
+                        "Rooms"
+                    };
+                    (group.to_owned(), recency as i64)
+                }
+            };
+            placements.push((room, group, order));
         }
     }
     Ok(placements)
@@ -750,7 +761,17 @@ pub(super) fn install(
         "Use synced room tags and spaces for rooms you haven’t arranged in YARM",
     ));
     tools.append(&import);
+    let import_status = gtk::Label::builder()
+        .wrap(true)
+        .xalign(0.)
+        .max_width_chars(32)
+        .visible(false)
+        .build();
+    import_status.add_css_class("caption");
+    tools.append(&import_status);
     import.connect_clicked(glib::clone!(
+        #[strong]
+        import_status,
         #[strong]
         state,
         #[strong]
@@ -768,9 +789,13 @@ pub(super) fn install(
                 .values()
                 .map(|(a, _)| a.client.clone())
                 .collect();
+            import_status.set_text("Reading synced room groups…");
+            import_status.set_visible(true);
             let job = runtime.spawn(matrix_layout(clients));
             button.set_sensitive(false);
             glib::spawn_future_local(glib::clone!(
+                #[strong]
+                import_status,
                 #[strong]
                 layout,
                 #[strong]
@@ -787,6 +812,7 @@ pub(super) fn install(
                     let mut count = 0;
                     let message = match result {
                         Ok(placements) => {
+                            let available = placements.len();
                             let mut l = layout.borrow_mut();
                             for (room, name, order) in placements {
                                 if l.placements
@@ -809,14 +835,17 @@ pub(super) fn install(
                                 sort.set_selected(0);
                                 save();
                             }
-                            if count == 0 {
-                                "No new tagged rooms or space memberships to import".to_owned()
+                            if available == 0 {
+                                "No joined conversations found. Sign in and let room sync finish before importing.".to_owned()
+                            } else if count == 0 {
+                                format!("All {available} joined conversations already have a YARM placement")
                             } else {
-                                format!("Imported {count} room placements")
+                                format!("Imported {count} of {available} conversations; {} already arranged", available-count)
                             }
                         }
                         Err(e) => e.to_string(),
                     };
+                    import_status.set_text(&message);
                     if let Some(toast) = button
                         .ancestor(adw::ToastOverlay::static_type())
                         .and_downcast::<adw::ToastOverlay>()

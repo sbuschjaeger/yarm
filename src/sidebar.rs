@@ -263,15 +263,30 @@ pub(super) fn install(
         .popover(&pop)
         .build();
     bar.pack_end(&menu);
-    let prefs = gtk::Button::with_label("Preferences…");
-    prefs.add_css_class("flat");
-    prefs.set_action_name(Some("win.preferences"));
-    prefs.connect_clicked(glib::clone!(
-        #[weak]
-        pop,
-        move |_| pop.popdown()
-    ));
-    tools.append(&prefs);
+    for (label, icon, action) in [
+        (
+            "Preferences…",
+            "preferences-system-symbolic",
+            "win.preferences",
+        ),
+        ("About YARM", "help-about-symbolic", "win.about"),
+    ] {
+        let contents = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        contents.append(&gtk::Image::from_icon_name(icon));
+        contents.append(&gtk::Label::new(Some(label)));
+        let button = gtk::Button::builder()
+            .child(&contents)
+            .action_name(action)
+            .build();
+        button.add_css_class("flat");
+        button.update_property(&[gtk::accessible::Property::Label(label)]);
+        button.connect_clicked(glib::clone!(
+            #[weak]
+            pop,
+            move |_| pop.popdown()
+        ));
+        tools.append(&button);
+    }
     let shortcuts = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     bar.pack_end(&shortcuts);
     for (label, action, icon) in [

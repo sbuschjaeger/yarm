@@ -1,0 +1,22 @@
+@define-color window_bg_color #0c122b;
+@define-color window_fg_color #ffffff;
+@define-color accent_bg_color #009ee3;
+@define-color accent_fg_color #0c122b;
+@define-color accent_color #59bdf7;
+
+window.background, .sidebar, .navigation-sidebar, #thread-pane {
+  background-color: #0c122b;
+  color: #ffffff;
+}
+headerbar, #compose-row, #search-palette, .palette-card, popover > contents {
+  background-color: mix(#0c122b, #59bdf7, 0.08);
+  color: #ffffff;
+}
+.chat-tab.active-chat, #room-list row:selected {
+  background-color: alpha(#009ee3, 0.24);
+  box-shadow: inset 0 -2px #59bdf7;
+}
+button.suggested-action { background-color: #009ee3; color: #0c122b; }
+.unread-count.mention { background-color: #983082; color: #ffffff; }
+.inline-context { border-left-color: #e82e82; }
+.attachment-card { border-left-color: #35cdb4; }

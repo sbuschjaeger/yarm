@@ -15,7 +15,7 @@ YARM brings work, personal, and community conversations into one GTK window on L
 - **Fast navigation.** Press **Ctrl+K** to switch rooms or search local message history. In the 1,000-room test, the switcher opened in 16 ms and local message search took 259 ms at the median, including debounce. The timeline renders visible rows, loads earlier messages as you scroll, and reuses cached thread replies when you reopen a thread.
 - **Markdown in chat.** Write headings, tables, lists, quotations, links, emphasis, inline code, and fenced code blocks. Give a fence a language such as `rust` or `python` for syntax highlighting. Messages also carry a plain-text fallback for other clients.
 - **Native tray icon.** Choose **Minimize to tray** to hide the window while accounts keep syncing. The panel menu offers **Open YARM** and **Quit YARM**. Closing the main window quits the app.
-- **Everyday messaging.** Reply, edit, react, attach files, preview images, and open a thread beside the conversation. Choose colored bubbles or a classic timeline, copy text across messages, and switch between light, dark, and system appearance.
+- **Everyday messaging.** Reply, edit, react, attach files, preview images, and open a thread beside the conversation. Choose colored bubbles or a classic timeline, copy text across messages, and switch between light, dark, system, and Lamarr appearance.
 
 ![Dark appearance with account labels, message bubbles, and a thread beside the room](docs/chat-dark.png)
 
@@ -42,6 +42,8 @@ Choose **Add account**, enter your homeserver, and sign in with a password or th
 For a disposable room with test contacts and messages, run `./tests/run-demo.sh` from a graphical session and use the homeserver and credentials printed in the terminal. The demo needs uv, D-Bus, and gnome-keyring.
 
 The [usage guide](docs/usage.md) covers notifications, backups, keyboard shortcuts, attachments, and LanguageTool Premium. Run `make test` for formatting, compilation, Clippy, and unit tests. On a machine with Mutter and Python GObject, run the disposable GUI suite with a private Wayland display using `MATRIX_TEST_HEADLESS=1 tests/run-local.sh gui_tests::native_send_and_history`. Performance measurements and outstanding work are in the [acceptance checklist](todo.md).
+
+The [Linux release plan](docs/release-plan.md) describes proposed Debian and RPM packages, installer checks, and GitHub release tests.
 
 ## License
 

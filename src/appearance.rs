@@ -156,23 +156,44 @@ pub fn install(
     );
     let style = adw::StyleManager::default();
     let theme_file = glib::user_config_dir().join("matrix-native-dev/color-scheme");
-    let scheme = gtk::DropDown::from_strings(&["System", "Light", "Dark"]);
+    let scheme = gtk::DropDown::from_strings(&["System", "Light", "Dark", "Lamarr"]);
     scheme.set_widget_name("color-scheme");
     scheme.set_valign(gtk::Align::Center);
     let scheme_row = adw::ActionRow::builder().title("Color scheme").build();
     adw::prelude::ActionRowExt::add_suffix(&scheme_row, &scheme);
     adw::prelude::PreferencesGroupExt::add(&group, &scheme_row);
+    let palette = gtk::CssProvider::new();
+    palette.load_from_string(include_str!("../data/lamarr.css"));
+    let display = gtk::prelude::WidgetExt::display(window);
+    let update_palette = move |choice, style: &adw::StyleManager| {
+        gtk::style_context_remove_provider_for_display(&display, &palette);
+        if choice == 3 && !style.is_high_contrast() {
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &palette,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+            );
+        }
+    };
+    style.connect_high_contrast_notify(glib::clone!(
+        #[weak]
+        scheme,
+        #[strong]
+        update_palette,
+        move |style| update_palette(scheme.selected(), style)
+    ));
     let apply_scheme = move |choice| {
         style.set_color_scheme(match choice {
             1 => adw::ColorScheme::ForceLight,
-            2 => adw::ColorScheme::ForceDark,
+            2 | 3 => adw::ColorScheme::ForceDark,
             _ => adw::ColorScheme::Default,
-        })
+        });
+        update_palette(choice, &style);
     };
     let choice = std::fs::read_to_string(&theme_file)
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
-        .filter(|n| *n < 3)
+        .filter(|n| *n < 4)
         .unwrap_or(0);
     scheme.set_selected(choice);
     apply_scheme(choice);

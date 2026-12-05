@@ -728,6 +728,20 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         }
     }
     let scheme = get("color-scheme").downcast::<gtk::DropDown>().unwrap();
+    scheme.set_selected(3);
+    assert!(adw::StyleManager::default().is_dark());
+    // GTK 4.12 exposes named palette colors through StyleContext.
+    #[allow(deprecated)]
+    let background = win.style_context().lookup_color("window_bg_color");
+    assert_eq!(background, Some(gtk::gdk::RGBA::parse("#0c122b").unwrap()));
+    gtk::prelude::WidgetExt::activate_action(&win, "win.about", None)?;
+    let about = gtk::Window::list_toplevels()
+        .into_iter()
+        .find_map(|w| w.downcast::<adw::AboutWindow>().ok())
+        .unwrap();
+    assert_eq!(about.developer_name(), "Sebastian Buschjäger");
+    assert_eq!(about.website(), "https://github.com/sbuschjaeger/yarm");
+    about.close();
     scheme.set_selected(2);
     assert!(adw::StyleManager::default().is_dark());
     scheme.set_selected(1);

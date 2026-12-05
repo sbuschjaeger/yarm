@@ -1313,6 +1313,26 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         move |_, _| preferences.present()
     ));
     window.add_action(&prefs_action);
+    let about = gtk::gio::SimpleAction::new("about", None);
+    about.connect_activate(glib::clone!(
+        #[weak]
+        window,
+        move |_, _| {
+            adw::AboutWindow::builder()
+                .transient_for(&window)
+                .modal(true)
+                .application_name("YARM: Yet Another Rust Matrix Client")
+                .application_icon("org.example.MatrixNativeDev")
+                .developer_name("Sebastian Buschjäger")
+                .version(env!("CARGO_PKG_VERSION"))
+                .comments(env!("CARGO_PKG_DESCRIPTION"))
+                .website("https://github.com/sbuschjaeger/yarm")
+                .license_type(gtk::License::MitX11)
+                .build()
+                .present();
+        }
+    ));
+    window.add_action(&about);
 
     let account_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
     settings.append(&account_box);

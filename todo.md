@@ -73,6 +73,10 @@
 - [x] Remove row hover shading, allow drag-copy across timeline events, and distinguish writer names and highlighted code in light, dark and high-contrast themes.
 - [x] Join consecutive messages from each sender, preserve individual message actions, add speaker tints and an outgoing color picker, and display file-type icons in both timeline layouts.
 
+## Planned distribution work
+
+- [ ] Qualify a Debian target, automate the release tests and publish a tested Debian package. Follow with the Fedora RPM and preflight source installer described in the [release plan](docs/release-plan.md).
+
 ## Remaining verification
 
 - [ ] Verify a paid LanguageTool response with a valid Premium API account. The request-contract and credential-storage tests use synthetic credentials.

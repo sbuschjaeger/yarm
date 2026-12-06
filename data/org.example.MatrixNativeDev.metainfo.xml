@@ -2,6 +2,8 @@
 <component type="desktop-application">
   <id>org.example.MatrixNativeDev</id>
   <name>YARM: Yet Another Rust Matrix Client</name>
+  <url type="homepage">https://github.com/sbuschjaeger/yarm</url>
+  <developer id="io.github.sbuschjaeger"><name>Sebastian Buschjäger</name></developer>
   <summary>Chat across Matrix accounts on the GNOME desktop</summary>
   <launchable type="desktop-id">org.example.MatrixNativeDev.desktop</launchable>
   <metadata_license>MIT</metadata_license>

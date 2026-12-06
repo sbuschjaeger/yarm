@@ -1,0 +1,99 @@
+name: Linux release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+    with:
+      full: true
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: debian13
+            profile: debian-build
+            image: debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
+            pattern: 'yarm_*_debian13_amd64.deb'
+          - target: fedora44
+            profile: fedora-build
+            image: fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
+            pattern: 'yarm-*.fc44.x86_64.rpm'
+    env:
+      TARGET: ${{ matrix.target }}
+      IMAGE: ${{ matrix.image }}
+      PROFILE: ${{ matrix.profile }}
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build native package
+        run: |
+          docker build --build-arg DISTRO="$IMAGE" --build-arg PROFILE="$PROFILE" -t yarm-build packaging/ci
+          mkdir -p "$RUNNER_TEMP/yarm/artifacts"
+          docker run --rm -v "$PWD:/work" -v "$RUNNER_TEMP/yarm:/output" -e RELEASE_TAG -e CARGO_INCREMENTAL=0 \
+            yarm-build bash -ec 'git config --global --add safe.directory /work; packaging/ci/build.sh "$1" /output/artifacts' -- "$TARGET"
+      - name: Obtain previous published package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATTERN: ${{ matrix.pattern }}
+        run: packaging/ci/previous.sh "$RUNNER_TEMP/previous" "$PATTERN"
+      - name: Install, launch, upgrade and remove in clean target
+        run: |
+          docker run --rm -v "$PWD/packaging/ci:/ci:ro" -v "$RUNNER_TEMP/yarm/artifacts:/artifacts:ro" \
+            -v "$RUNNER_TEMP/yarm/migration:/migration:ro" -v "$RUNNER_TEMP/previous:/previous:ro" \
+            "$IMAGE" /ci/package-test.sh "$TARGET"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: package-${{ matrix.target }}
+          path: ${{ runner.temp }}/yarm/artifacts/
+          if-no-files-found: error
+  publish:
+    needs: [checks, package]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - name: Prepare release files
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          git archive --prefix="yarm-$TAG/" -o "dist/yarm-$TAG-source.tar.gz" "$GITHUB_SHA"
+          cp install.sh dist/
+          (cd dist && sha256sum ./*.deb ./*.rpm ./*.tar.gz install.sh > SHA256SUMS)
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-path: 'dist/*'
+      - name: Verify draft downloads and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --json isDraft --jq .isDraft > "$RUNNER_TEMP/is-draft"; then
+            grep -Fxq true "$RUNNER_TEMP/is-draft"
+          else
+            gh release create "$TAG" --verify-tag --draft --title "YARM $TAG" --generate-notes --notes 'Linux packages for Debian 13 amd64 and Fedora 44 x86_64. The source archive includes install.sh.'
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          gh release download "$TAG" --dir "$RUNNER_TEMP/verify"
+          cmp dist/SHA256SUMS "$RUNNER_TEMP/verify/SHA256SUMS"
+          (cd "$RUNNER_TEMP/verify" && sha256sum --check SHA256SUMS)
+          gh release edit "$TAG" --draft=false

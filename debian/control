@@ -1,0 +1,17 @@
+Source: yarm
+Section: net
+Priority: optional
+Maintainer: Sebastian Buschjäger <sbuschjaeger@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), pkgconf, libsqlite3-dev, cmake, perl, libgtk-4-dev (>= 4.12), libadwaita-1-dev (>= 1.4), libgtksourceview-5-dev, libspelling-1-dev, libglib2.0-dev
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+Homepage: https://github.com/sbuschjaeger/yarm
+
+Package: yarm
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}, libglib2.0-bin
+Recommends: libsecret-tools, gnome-keyring
+Suggests: python3-gi, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1
+Description: Native multi-account Matrix client for GNOME
+ YARM combines encrypted conversations from several Matrix accounts in
+ one GTK window with room groups, threads, and local history search.

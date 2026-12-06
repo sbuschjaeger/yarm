@@ -21,12 +21,13 @@ YARM brings work, personal, and community conversations into one GTK window on L
 
 ## Install on Linux
 
-You need stable Rust and Cargo, Make, a C/C++ toolchain, pkg-config, and the development files for GTK 4.12+, libadwaita 1.4+, GtkSourceView 5, and libspelling. The build also uses GLib’s `glib-compile-resources`. Install a spelling dictionary for the languages you write in.
+You need stable Rust and Cargo, Make, a C/C++ toolchain, pkg-config, and the development files for GTK 4.12+, libadwaita 1.4+, GtkSourceView 5, libspelling, and SQLite. The build also uses GLib’s `glib-compile-resources`. Install a spelling dictionary for the languages you write in.
 
 From the repository root, install for your user:
 
 ```sh
-make install-user
+./install.sh --check
+./install.sh
 ```
 
 Open **YARM: Yet Another Rust Matrix Client** in GNOME Activities. The installer places the release binary in `~/.local/bin` and the desktop entry, icons, D-Bus service, and license under `~/.local/share`. Run the same command to update. The existing app ID and account storage are preserved for upgrades from **Matrix (Development)**.
@@ -43,7 +44,7 @@ For a disposable room with test contacts and messages, run `./tests/run-demo.sh`
 
 The [usage guide](docs/usage.md) covers notifications, backups, keyboard shortcuts, attachments, and LanguageTool Premium. Run `make test` for formatting, compilation, Clippy, and unit tests. On a machine with Mutter and Python GObject, run the disposable GUI suite with a private Wayland display using `MATRIX_TEST_HEADLESS=1 tests/run-local.sh gui_tests::native_send_and_history`. Performance measurements and outstanding work are in the [acceptance checklist](todo.md).
 
-The [Linux release plan](docs/release-plan.md) describes proposed Debian and RPM packages, installer checks, and GitHub release tests.
+For Debian 13 amd64 and Fedora 44 x86_64, tagged [GitHub Releases](https://github.com/sbuschjaeger/yarm/releases) are the distribution point. Install the matching downloaded file with `sudo apt install ./yarm_<version>_debian13_amd64.deb` or `sudo dnf install ./yarm-<version>-1.fc44.x86_64.rpm`. The [release guide](docs/release-plan.md) covers qualification, rehearsals, and checksums.
 
 ## License
 

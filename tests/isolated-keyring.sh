@@ -9,9 +9,9 @@ case "${WAYLAND_DISPLAY:-}" in
     *) export WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ;;
 esac
 export XDG_RUNTIME_DIR="$XDG_DATA_HOME/runtime"
-mkdir -m 700 -p "$XDG_RUNTIME_DIR"
+install -d -m 700 "$XDG_RUNTIME_DIR"
 control="$XDG_RUNTIME_DIR/keyring"
-mkdir -m 700 -p "$control"
+install -d -m 700 "$control"
 printf 'disposable-test' | gnome-keyring-daemon --unlock --components=secrets --control-directory="$control" >/dev/null
 export GNOTIFICATION_BACKEND=gtk
 if [ -n "${MATRIX_TEST_A11Y:-}" ]; then

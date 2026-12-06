@@ -1,0 +1,41 @@
+name: Quality checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '21 3 * * *'
+  workflow_call:
+    inputs:
+      full:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build Debian test environment
+        run: |
+          docker build --build-arg DISTRO=debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 --build-arg PROFILE=debian-test -t yarm-ci packaging/ci
+      - name: Run checks and disposable-server tests
+        env:
+          SUITE: ${{ (inputs.full || github.event_name == 'schedule') && 'full' || 'pr' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/yarm-home"
+          docker run --rm --shm-size=1g --user "$(id -u):$(id -g)" -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
+            -v "$PWD:/work" -v "$RUNNER_TEMP/yarm-home:/home/ci" -e HOME=/home/ci -e CARGO_PROFILE_DEV_DEBUG=0 \
+            -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_INCREMENTAL=0 yarm-ci packaging/ci/test.sh "$SUITE" 2>&1 | tee "$RUNNER_TEMP/yarm-ci.log"
+        shell: bash
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: failure()
+        with:
+          name: quality-log
+          path: |
+            ${{ runner.temp }}/yarm-ci.log
+            ${{ runner.temp }}/yarm-home/evidence/

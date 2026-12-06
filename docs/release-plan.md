@@ -1,6 +1,15 @@
-# Proposed Linux release and test plan
+# Linux release and test guide
 
-The first milestone is an installable x86-64 Debian package attached to a tagged GitHub Release. Add an x86-64 Fedora RPM once the same install, upgrade and desktop tests pass on Fedora. Publish the exact distribution release and architecture alongside each asset. The existing source installation remains available while packaging is developed.
+[Quality checks](../.github/workflows/ci.yml) run on pull requests, main and a daily schedule. [Linux release](../.github/workflows/release.yml) packages Debian 13 amd64 and Fedora 44 x86_64 independently. Each build uses Rust 1.100.0 and a digest-pinned target image. The lockfile’s highest declared dependency minimum is currently Rust 1.96. Build prerequisites are listed in [the preflight script](../install.sh).
+
+## Maintainer procedure
+
+1. Update the version in Cargo.toml, Cargo.lock, debian/changelog and the RPM changelog. Keep the desktop ID stable.
+2. Run **Actions → Linux release → Run workflow** on the candidate commit. Download the package artifacts. Inspect the native dependencies, desktop launch and tray results for both distributions. The manual run has read-only repository permissions.
+3. After review, create the matching `vX.Y.Z` tag on that commit. The publishing job requires both package tests and the full test suite. It attaches the packages, installer, source archive, SHA-256 manifest and provenance. A failed download verification leaves a draft for inspection and retry.
+4. To verify a downloaded asset, download the manifest and matching file, run `sha256sum --check --ignore-missing SHA256SUMS`, then `gh attestation verify FILE -R sbuschjaeger/yarm`.
+
+The [Debian rules](../debian/rules) and [RPM spec](../packaging/yarm.spec) share the Makefile’s staged installation. [Package acceptance](../packaging/ci/package-test.sh) runs in a fresh image, looks up the previous release for that distribution and exercises launcher activation, group persistence, tray and removal. With no previous package it stages a source-prefix installation and checks for a user launcher that shadows the system package. Encrypted session recovery has its own disposable-server test.
 
 ## Pull requests and scheduled checks
 
@@ -33,6 +42,6 @@ Save failure logs and screenshots from the disposable display. Keep the 1,000-ro
 
 ## Source installer contract
 
-Propose a repository script named `install.sh`. Running `./install.sh --check` should report missing or outdated Rust/Cargo, Make, C/C++ tools, pkg-config, GLib resource compiler and native development libraries, with distro-specific package hints for tested targets. Report Secret Service, spelling dictionaries and tray support separately according to the features they enable.
+Running `./install.sh --check` should report missing or outdated Rust/Cargo, Make, C/C++ tools, pkg-config, GLib resource compiler and native development libraries, with distro-specific package hints for tested targets. Report Secret Service, spelling dictionaries and tray support separately according to the features they enable.
 
 The default install target is the current user's local prefix. Support an explicit `--prefix` and show it before installation. Reuse the locked release build and Makefile installation paths. Build as the invoking user, stop on a failed check or build, and print the installed executable and launcher paths. Test paths containing spaces, an unwritable prefix and an existing older installation. Dependency installation through the system package manager remains an explicit user action.

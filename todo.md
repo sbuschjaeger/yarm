@@ -3,6 +3,7 @@
 ## Verified
 
 - [x] Open a message’s read-receipt list in an encrypted direct chat and verify the peer’s Matrix ID. Reader lists are computed when opened.
+- [x] Compare read-receipt rendering with commit `3215851` on the same headless Mutter release fixture with 24 rooms, one run per version. First room switch went from 82.1 to 91.4 ms. One-account foreground and minimized PSS both went from 167,692 to 177,852 KiB. Two-account foreground PSS went from 178,056 to 196,452 KiB. Scroll frame p95 was 16.67 ms in both runs. Search p95 including debounce went from 248.1 to 249.5 ms, and idle CPU over 30 s from 2.20% to 2.23% of one core. Both runs completed with an accessibility registry warning on the headless host. A single pair does not establish how much of the memory difference comes from the receipt control.
 
 - [x] Resize the room list by dragging its divider on a headless GNOME desktop. Remove a populated group in the GTK interface and verify its rooms remain available.
 

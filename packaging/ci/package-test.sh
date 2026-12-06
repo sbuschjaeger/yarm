@@ -24,7 +24,10 @@ esac
 [[ ${#pkg[@]} == 1 && ${#old[@]} -le 1 ]]
 useradd -m tester
 home=/home/tester
-export GSK_RENDERER=cairo
+export ATSPI_DBUS_IMPLEMENTATION=dbus-daemon GSK_RENDERER=cairo
+XDG_RUNTIME_DIR=/run/user/$(id -u tester)
+export XDG_RUNTIME_DIR
+install -d -m 700 -o tester -g tester "$XDG_RUNTIME_DIR"
 launch() {
     runuser -u tester -- env HOME="$home" GDK_BACKEND=x11 xvfb-run -a dbus-run-session -- /ci/desktop-smoke.sh "$@"
 }

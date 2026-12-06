@@ -136,6 +136,13 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
                 .contains("@peer:localhost")
         );
         assert!(get("chat-tabs").observe_children().n_items() >= 2);
+        assert_eq!(
+            get("color-scheme")
+                .downcast::<gtk::DropDown>()
+                .unwrap()
+                .selected(),
+            3
+        );
         return Ok(());
     }
     get("homeserver")
@@ -739,6 +746,8 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         .into_iter()
         .find_map(|w| w.downcast::<adw::AboutWindow>().ok())
         .unwrap();
+    assert_eq!(about.version(), env!("CARGO_PKG_VERSION"));
+    assert_eq!(about.application_icon(), "org.example.MatrixNativeDev");
     assert_eq!(about.developer_name(), "Sebastian Buschjäger");
     assert_eq!(about.website(), "https://github.com/sbuschjaeger/yarm");
     about.close();
@@ -1302,6 +1311,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
             Some(&("@peer:localhost", env::var("MATRIX_TEST_ROOM")?, &event).to_variant()),
         );
         wait(|| get("history-forward").is_sensitive() && messages.model().unwrap().n_items() > 0)?;
+        scheme.set_selected(3);
         buffer.set_text("restart room draft");
         gtk::prelude::WidgetExt::activate_action(
             &win,
@@ -1688,6 +1698,21 @@ fn conversation_flows(
         .unwrap()
         .emit_by_name::<bool>("activate-link", &[&link]);
     wait(|| details.text().contains(fixture.as_str()) && get("history-forward").is_sensitive())?;
+    run("dm", probe, peer, "dm")?;
+    run("dm", peer, probe, "dm")?;
+    wait(|| has_excerpt(&timeline))?;
+    let original_row = widget(&timeline, target.str().unwrap()).ok_or("Missing original DM")?;
+    let read = widget(&original_row, "read-by")
+        .unwrap()
+        .downcast::<gtk::MenuButton>()
+        .unwrap();
+    read.popup();
+    wait(|| {
+        widget(read.upcast_ref(), "receipt-readers")
+            .and_downcast::<gtk::Label>()
+            .is_some_and(|label| label.text().lines().any(|id| id == probe))
+    })?;
+    read.popdown();
     run("dm", probe, peer, "dm")?;
     let import = get("import-room-layout").downcast::<gtk::Button>().unwrap();
     import.emit_clicked();

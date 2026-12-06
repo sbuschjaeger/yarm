@@ -2,6 +2,8 @@
 
 ## Verified
 
+- [x] Open a message’s read-receipt list in an encrypted direct chat and verify the peer’s Matrix ID. Reader lists are computed when opened.
+
 - [x] Resize the room list by dragging its divider on a headless GNOME desktop. Remove a populated group in the GTK interface and verify its rooms remain available.
 
 - [x] Jump to the original message and open its thread in an encrypted direct chat. Highlight mentions in message text, provide a tab-free layout and import untagged conversations into People and Rooms.
@@ -75,7 +77,11 @@
 
 ## Planned distribution work
 
-- [ ] Qualify a Debian target, automate the release tests and publish a tested Debian package. Follow with the Fedora RPM and preflight source installer described in the [release plan](docs/release-plan.md).
+- [x] Build and install the Fedora 44 x86_64 RPM, activate both launchers, invoke Open and Quit through the registered tray menu, and verify removal preserves the grouped-room fixture.
+- [ ] Verify the Fedora title-bar minimize button and window reappearance on a full desktop. The local headless accessibility registry exposed only the indicator helper. CI retains the full window assertions by default.
+- [x] Build a Debian 13 amd64 package, install and launch it in a clean Debian userland, reopen it from the tray, and verify that removal preserves grouped-room data.
+- [x] Implement the version-tag and manual GitHub workflows, pinned build images, dependency audit and preflight installer in the [release guide](docs/release-plan.md).
+- [ ] Run the workflow on GitHub and publish the reviewed first version tag. Exercise an upgrade from a previous public package once one exists.
 
 ## Remaining verification
 

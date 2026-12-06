@@ -146,3 +146,5 @@
   background: linear-gradient(to right, transparent 3px, alpha(currentColor, 0.18) 3px, alpha(currentColor, 0.18) 4px, transparent 4px);
 }
 #room-list-divider:hover { background-color: alpha(@accent_bg_color, 0.18); }
+.read-by > button { padding: 1px 5px; min-height: 16px; min-width: 16px; }
+.read-by image { -gtk-icon-size: 13px; }

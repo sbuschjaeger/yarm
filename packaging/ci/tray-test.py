@@ -1,4 +1,5 @@
 """Hide the installed client, then reopen it through its exported tray menu."""
+import os
 import sys
 import time
 from pathlib import Path
@@ -35,9 +36,11 @@ def tray_button():
 
 marker = Path(sys.argv[1])
 wait(marker.is_file)
-button = wait(tray_button)
-assert button.do_action(0)
-wait(lambda: not tray_button())
+check_window = os.getenv("YARM_TEST_TRAY_MENU_ONLY") != "1"
+if check_window:
+    button = wait(tray_button)
+    assert button.do_action(0)
+    wait(lambda: not tray_button())
 bus = Gio.bus_get_sync(Gio.BusType.SESSION)
 destination, path = marker.read_text().splitlines()
 
@@ -51,7 +54,15 @@ menu, = call(path, "org.freedesktop.DBus.Properties", "Get",
              GLib.Variant("(ss)", ("org.kde.StatusNotifierItem", "Menu")))
 _, layout = call(menu, "com.canonical.dbusmenu", "GetLayout",
                  GLib.Variant("(iias)", (0, -1, ["label"])))
-item = next(i for i, props, _ in layout[2] if props.get("label") == "Open YARM")
-call(menu, "com.canonical.dbusmenu", "Event",
-     GLib.Variant("(isvu)", (item, "clicked", GLib.Variant("i", 0), 0)))
-wait(tray_button)
+
+
+def activate(label):
+    item = next(i for i, props, _ in layout[2] if props.get("label") == label)
+    call(menu, "com.canonical.dbusmenu", "Event",
+         GLib.Variant("(isvu)", (item, "clicked", GLib.Variant("i", 0), 0)))
+
+
+activate("Open YARM")
+if check_window:
+    wait(tray_button)
+activate("Quit YARM")

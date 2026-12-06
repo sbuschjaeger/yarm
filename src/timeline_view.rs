@@ -73,6 +73,96 @@ pub(super) fn texture(pixels: image::RgbaImage) -> gdk::MemoryTexture {
         w as usize * 4,
     )
 }
+fn receipt_button(item: &gtk::ListItem, model: &gio::ListStore) -> gtk::MenuButton {
+    let button = gtk::MenuButton::builder()
+        .icon_name("view-reveal-symbolic")
+        .tooltip_text("Read by")
+        .halign(gtk::Align::Start)
+        .css_classes(["flat", "read-by"])
+        .build();
+    button.set_widget_name("read-by");
+    button.update_property(&[gtk::accessible::Property::Label("Read by")]);
+    button.set_create_popup_func(glib::clone!(
+        #[weak]
+        item,
+        #[weak]
+        model,
+        move |button| {
+            let names = gtk::Label::builder().xalign(0.).selectable(true).build();
+            names.set_widget_name("receipt-readers");
+            let scroll = gtk::ScrolledWindow::builder()
+                .child(&names)
+                .propagate_natural_height(true)
+                .max_content_height(240)
+                .propagate_natural_width(true)
+                .max_content_width(360)
+                .build();
+            let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            let title = gtk::Label::builder()
+                .label("Read by")
+                .xalign(0.)
+                .css_classes(["heading"])
+                .build();
+            content.append(&title);
+            content.append(&scroll);
+            let popover = gtk::Popover::builder().child(&content).build();
+            popover.connect_show(glib::clone!(
+                #[weak]
+                item,
+                #[weak]
+                model,
+                move |_| {
+                    let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
+                        return;
+                    };
+                    let current = obj.borrow::<Row>();
+                    let Some(event) = current.item.as_event() else {
+                        return;
+                    };
+                    let thread = event.content().thread_root();
+                    let mut readers = std::collections::BTreeSet::new();
+                    for index in item.position()..model.n_items() {
+                        let Some(obj) = model.item(index).and_downcast::<glib::BoxedAnyObject>()
+                        else {
+                            continue;
+                        };
+                        let row = obj.borrow::<Row>();
+                        let Some(later) = row.item.as_event() else {
+                            continue;
+                        };
+                        if later.content().thread_root() != thread {
+                            continue;
+                        }
+                        for (id, receipt) in later.read_receipts() {
+                            use matrix_sdk::ruma::events::receipt::ReceiptThread;
+                            let applies = match &receipt.thread {
+                                ReceiptThread::Unthreaded => true,
+                                ReceiptThread::Main => thread.is_none(),
+                                ReceiptThread::Thread(root) => {
+                                    thread.as_ref() == Some(root) || event.event_id() == Some(root)
+                                }
+                                _ => false,
+                            };
+                            if applies && id.as_str() != event.sender().as_str() {
+                                readers.insert(id.to_string());
+                            }
+                        }
+                    }
+                    names.set_text(
+                        if readers.is_empty() {
+                            "No read receipts available".to_owned()
+                        } else {
+                            readers.into_iter().collect::<Vec<_>>().join("\n")
+                        }
+                        .as_str(),
+                    );
+                }
+            ));
+            button.set_popover(Some(&popover));
+        }
+    ));
+    button
+}
 pub fn new(
     runtime: Arc<Runtime>,
     avatars: crate::avatars::Avatars,
@@ -82,6 +172,8 @@ pub fn new(
     let range = selection::Selection::default();
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(glib::clone!(
+        #[weak]
+        model,
         #[strong]
         runtime,
         move |_, obj| {
@@ -210,6 +302,7 @@ pub fn new(
             replies.add_css_class("flat");
             replies.add_css_class("accent");
             row.append(&replies);
+            row.append(&receipt_button(item, &model));
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
             line.set_margin_start(18);
             line.set_margin_end(18);
@@ -435,7 +528,16 @@ pub fn new(
         label.next_sibling().unwrap().set_visible(attach.is_some());
         row.render(&label);
         bound.bind(item, &label);
-        let replies = widget.last_child().and_downcast::<gtk::Button>().unwrap();
+        let receipts = widget
+            .last_child()
+            .and_downcast::<gtk::MenuButton>()
+            .unwrap();
+        receipts.popdown();
+        receipts.set_visible(message && event.event_id().is_some());
+        let replies = receipts
+            .prev_sibling()
+            .and_downcast::<gtk::Button>()
+            .unwrap();
         replies.set_visible(false);
         let thread = event
             .content()

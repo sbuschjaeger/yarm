@@ -46,6 +46,8 @@ The [usage guide](docs/usage.md) covers notifications, backups, keyboard shortcu
 
 For Debian 13 amd64 and Fedora 44 x86_64, tagged [GitHub Releases](https://github.com/sbuschjaeger/yarm/releases) are the distribution point. Install the matching downloaded file with `sudo apt install ./yarm_<version>_debian13_amd64.deb` or `sudo dnf install ./yarm-<version>-1.fc44.x86_64.rpm`. The [release guide](docs/release-plan.md) covers qualification, rehearsals, and checksums.
 
+When switching from a per-user source install to a distribution package, quit YARM and move the old `org.example.MatrixNativeDev.desktop` in `~/.local/share/applications/` and matching `.service` in `~/.local/share/dbus-1/services/` to a backup directory. Otherwise the desktop may keep launching the older user binary. Both installs use the same account data and keyring entries.
+
 ## License
 
 YARM is released under the [MIT License](LICENSE). You may use, modify, and redistribute it, including commercially, provided you retain the copyright and license notice. The software is provided without warranty.

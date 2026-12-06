@@ -33,3 +33,5 @@ Choose **Import Element groups and order** in the room-list menu to copy synced 
 In **Invite someone** or **Create a private room → Invite people (optional)**, search by display name, part of a Matrix ID, or server. Enter `#tag` to find known members of rooms with a matching Matrix room tag. Select a person from the results. When creating a room, use **Add to invitation list** to include several people before choosing **Create**.
 
 Click an inline image to open its full-size viewer. Choose **Open thread** on a threaded message to read its conversation in the thread pane. Middle-click a chat tab to close it.
+
+Use the eye at the bottom left of a message to see who has read through it. YARM checks receipts available in the loaded timeline, including later receipts in the same conversation. An empty list means no reader information is available.

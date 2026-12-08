@@ -1461,7 +1461,14 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
                 .set_active(true);
         }
         let host = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let new_win = gtk::ApplicationWindow::new(&app);
+        // The preference probe registers application-wide notification actions.
+        // Keep those actions scoped to its own window throughout the restart test.
+        let probe_app = gtk::Application::builder()
+            .application_id("org.example.MatrixNativeDev.PreferenceProbe")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        probe_app.register(gtk::gio::Cancellable::NONE)?;
+        let new_win = gtk::ApplicationWindow::new(&probe_app);
         let _notify = desktop::install(
             &new_win,
             &host,

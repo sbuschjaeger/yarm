@@ -17,6 +17,7 @@ use std::{
 pub struct Saved {
     pub tabs: Vec<String>,
     pub active: Option<String>,
+    pub activity: BTreeMap<matrix_sdk::ruma::OwnedRoomId, u64>,
     pub selected_at: i64,
     pub drafts: BTreeMap<String, String>,
     pub anchors: BTreeMap<String, OwnedEventId>,

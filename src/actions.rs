@@ -138,11 +138,6 @@ pub fn render(
                 "[Room event]"
             }
         });
-    let reactions = event
-        .reactions()
-        .iter()
-        .map(|(key, senders)| format!(" {key} {}", senders.len()))
-        .collect::<String>();
     use matrix_sdk::ruma::events::room::message::MessageType;
     let formatted = event
         .content()
@@ -204,10 +199,7 @@ pub fn render(
         body
     };
     if continuation {
-        return format!(
-            "{body}{}<small>{edited}{delivery}</small>",
-            glib::markup_escape_text(&reactions)
-        );
+        return format!("{body}<small>{edited}{delivery}</small>");
     }
     let name = glib::markup_escape_text(sender_name(event));
     let style = adw::StyleManager::default();
@@ -221,14 +213,7 @@ pub fn render(
         };
         format!("<span foreground=\"{color}\">{name}</span>")
     };
-    format!(
-        "<b>{name}</b>   <small>{}{}{}</small>\n{}{}",
-        time,
-        edited,
-        delivery,
-        body,
-        glib::markup_escape_text(&reactions)
-    )
+    format!("<b>{name}</b>   <small>{time}{edited}{delivery}</small>\n{body}")
 }
 
 #[derive(Clone)]

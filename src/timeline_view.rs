@@ -16,6 +16,7 @@ struct Row {
     continuation: bool,
     continues: bool,
     item: Arc<TimelineItem>,
+    timeline: std::sync::Weak<matrix_sdk_ui::timeline::Timeline>,
     room: Room,
 }
 impl Row {
@@ -77,7 +78,7 @@ fn receipt_button(item: &gtk::ListItem, model: &gio::ListStore) -> gtk::MenuButt
     let button = gtk::MenuButton::builder()
         .icon_name("view-reveal-symbolic")
         .tooltip_text("Read by")
-        .halign(gtk::Align::Start)
+        .valign(gtk::Align::Start)
         .css_classes(["flat", "read-by"])
         .build();
     button.set_widget_name("read-by");
@@ -253,6 +254,13 @@ pub fn new(
             heading.append(&file_icon);
             heading.append(&label);
             row.append(&heading);
+            let reactions = gtk::FlowBox::builder()
+                .halign(gtk::Align::End)
+                .selection_mode(gtk::SelectionMode::None)
+                .column_spacing(3)
+                .row_spacing(2)
+                .build();
+            row.append(&reactions);
             let picture = gtk::Picture::builder()
                 .content_fit(gtk::ContentFit::Contain)
                 .build();
@@ -302,7 +310,6 @@ pub fn new(
             replies.add_css_class("flat");
             replies.add_css_class("accent");
             row.append(&replies);
-            row.append(&receipt_button(item, &model));
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
             line.set_margin_start(18);
             line.set_margin_end(18);
@@ -367,6 +374,7 @@ pub fn new(
             save.set_halign(gtk::Align::End);
             save.set_valign(gtk::Align::Start);
             heading.append(&save);
+            heading.append(&receipt_button(item, &model));
             let more = gtk::Button::builder()
                 .icon_name("view-more-symbolic")
                 .tooltip_text("Message actions · Reply, react or edit")
@@ -528,16 +536,64 @@ pub fn new(
         label.next_sibling().unwrap().set_visible(attach.is_some());
         row.render(&label);
         bound.bind(item, &label);
-        let receipts = widget
+        let reactions = heading
+            .next_sibling()
+            .and_downcast::<gtk::FlowBox>()
+            .unwrap();
+        while let Some(child) = reactions.first_child() {
+            reactions.remove(&child);
+        }
+        reactions.set_visible(!event.reactions().is_empty());
+        for (emoji, senders) in event.reactions().iter() {
+            let button = gtk::Button::with_label(&format!("{emoji} {}", senders.len()));
+            button.add_css_class("reaction-chip");
+            button.set_widget_name("reaction-chip");
+            if row
+                .room
+                .client()
+                .user_id()
+                .is_some_and(|id| senders.contains_key(id))
+            {
+                button.add_css_class("accent");
+            }
+            let names = senders
+                .keys()
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            button.set_tooltip_text(Some(&names));
+            let timeline = row.timeline.clone();
+            button.set_sensitive(timeline.strong_count() > 0);
+            let emoji = emoji.clone();
+            let id = event.identifier();
+            let runtime = runtime.clone();
+            button.connect_clicked(move |button| {
+                let Some(timeline) = timeline.upgrade() else {
+                    return;
+                };
+                let id = id.clone();
+                let emoji = emoji.clone();
+                let job = runtime.spawn(async move { timeline.toggle_reaction(&id, &emoji).await });
+                let toast = button
+                    .ancestor(adw::ToastOverlay::static_type())
+                    .and_downcast::<adw::ToastOverlay>();
+                glib::spawn_future_local(async move {
+                    if let Ok(Err(error)) = job.await
+                        && let Some(toast) = toast
+                    {
+                        toast.add_toast(adw::Toast::new(&error.to_string()));
+                    }
+                });
+            });
+            reactions.insert(&button, -1);
+        }
+        let receipts = heading
             .last_child()
             .and_downcast::<gtk::MenuButton>()
             .unwrap();
         receipts.popdown();
         receipts.set_visible(message && event.event_id().is_some());
-        let replies = receipts
-            .prev_sibling()
-            .and_downcast::<gtk::Button>()
-            .unwrap();
+        let replies = widget.last_child().and_downcast::<gtk::Button>().unwrap();
         replies.set_visible(false);
         let thread = event
             .content()
@@ -683,6 +739,7 @@ pub fn update(
     old: &[Arc<TimelineItem>],
     next: &[Arc<TimelineItem>],
     room: &Room,
+    timeline: Option<&Arc<matrix_sdk_ui::timeline::Timeline>>,
 ) {
     let start = old
         .iter()
@@ -732,6 +789,7 @@ pub fn update(
                     .filter(|v| Some(v) != previous.as_ref())
                     .map(|v| v.to_string()),
                 item: item.clone(),
+                timeline: timeline.map(Arc::downgrade).unwrap_or_default(),
                 room: room.clone(),
             })
         })

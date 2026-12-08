@@ -1,3 +1,11 @@
+yarm (0.1.1) unstable; urgency=medium
+
+  * Load recent room history and keep conversations live after notification clicks.
+  * Add interactive reactions, account-aware activity sorting and sidebar multi-selection.
+  * Improve session renewal, read receipts and idle sidebar updates.
+
+ -- Sebastian Buschjäger <sbuschjaeger@users.noreply.github.com>  Tue, 08 Dec 2026 12:00:00 +0100
+
 yarm (0.1.0) unstable; urgency=medium
 
   * Initial native package.

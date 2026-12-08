@@ -106,6 +106,9 @@ def run(executable, args, demo=False):
                     api(base, f"rooms/{room}/send/m.room.message/drag-{seq}",
                         dict(msgtype="m.text", body=f"Selectable café message {seq}"), peer, "PUT")
             if os.environ.get("MATRIX_TEST_HISTORY"):
+                second_room = api(base, "createRoom", {"name": "Activity ordering"}, token)["room_id"]
+                api(base, f"rooms/{second_room}/invite", {"user_id": "@peer:localhost"}, token)
+                api(base, f"rooms/{second_room}/join", {}, peer)
                 for seq in range(32):
                     api(base, f"rooms/{room}/send/m.room.message/history-{seq}",
                         dict(msgtype="m.text", body="feasibility review" if seq == 31 else f"Earlier conversation {seq}"), peer, "PUT")
@@ -173,6 +176,8 @@ def run(executable, args, demo=False):
                        MATRIX_TEST_QUERY="feasibility", MATRIX_TEST_SECOND_PASSWORD=peer_password,
                        XDG_DATA_HOME=str(Path(directory, "app-data")),
                        XDG_CONFIG_HOME=directory, XDG_CACHE_HOME=directory)
+            if os.environ.get("MATRIX_TEST_HISTORY"):
+                env["MATRIX_TEST_ACTIVITY_ROOM"] = second_room
             # The outage test owns this second process so it can stop and restart it.
             if not demo and total == 1 and (not any("::" in arg for arg in args) or any("independent_servers" in arg for arg in args)):
                 other = Path(directory, "secondary")

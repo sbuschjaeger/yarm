@@ -311,7 +311,7 @@ impl ThreadView {
             })
             .cloned()
             .collect();
-        timeline_view::update(&self.model, &[], &previous, &room);
+        timeline_view::update(&self.model, &[], &previous, &room, None);
         {
             let mut s = self.state.borrow_mut();
             let saved = self
@@ -365,7 +365,17 @@ impl ThreadView {
                         .take(2)
                         .count()
                         < 2;
-                    backend::watch_timeline(t, revision, fetch, tx).await;
+                    backend::watch_timeline(
+                        t,
+                        revision,
+                        if fetch {
+                            backend::History::Page
+                        } else {
+                            backend::History::None
+                        },
+                        tx,
+                    )
+                    .await;
                 })
             } else {
                 self.runtime.spawn(backend::watch(
@@ -390,9 +400,9 @@ impl ThreadView {
                             view.send.set_sensitive(true);
                         }
                         view.state.borrow_mut().recent = Some((key.clone(), t.clone()));
-                        view.state.borrow_mut().timeline = Some(t);
+                        view.state.borrow_mut().timeline = Some(t.clone());
                         if !items.is_empty() || previous.is_empty() {
-                            timeline_view::update(&view.model, &previous, &items, &room);
+                            timeline_view::update(&view.model, &previous, &items, &room, Some(&t));
                             previous = items;
                         }
                         view.status.set_text("");

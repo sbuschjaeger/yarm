@@ -2,6 +2,21 @@
 
 ## Verified
 
+- [x] Open a live room, automatically backfill three days of available history, and receive a new message while viewing it. The debug Synapse fixture checked delivery from a second device and an unread room moving to the top of its group.
+- [x] Follow the GNOME notification action into the correct account’s live room and verify its sidebar highlight. Hovering a reaction lists sender IDs, and clicking another person’s reaction updates the count and sender list.
+
+- [x] Select sidebar conversations individually with Ctrl-click or as a range with Shift-click, then drag the selection together. Verified using pointer input against two accounts sharing the same room on headless Mutter.
+
+- [x] Bulk-move conversations from two accounts into one group, including two account-specific copies of the same room. Search selections survive filter changes. The picker opened in 26.6 ms on the 1,000-room headless Mutter release fixture.
+
+- [x] Remove the dedicated expired-sign-in workflow while preserving token renewal and compatibility with previously archived sessions.
+
+- [x] Request and renew refresh tokens for password and Matrix SSO sign-ins on disposable Synapse. Verify password token rotation reaches the keyring and archived accounts are skipped at startup while the old encrypted store remains available.
+
+- [x] Place the read-receipt eye at the top right of each message and open it in the encrypted DM test. Grouped messages retain individual controls.
+- [x] Profile the blinking sidebar on the installed client. GTK repeatedly replaced rows and rebuilt avatars. Before the sync changes, three settled 10-second samples measured 22.4%, 23.1% and 26.1% of one core. After restarting the updated release with the same accounts, six samples measured 2.2%, 0.8%, 1.0%, 0.8%, 1.0% and 0.8%. The reported 100% peak was not captured.
+- [x] Run the headless Mutter release fixture with two accounts and 1,000 seeded rooms. First room switch took 61.8 ms, scroll frame p95 was 16.67 ms and 30-second idle CPU averaged 2.20% of one core. One-account foreground/minimized PSS was 226,890 KiB, and two-account foreground PSS was 250,438 KiB. The fixture passed with a headless accessibility-registry warning.
+
 - [x] Open a message’s read-receipt list in an encrypted direct chat and verify the peer’s Matrix ID. Reader lists are computed when opened.
 - [x] Compare read-receipt rendering with commit `3215851` on the same headless Mutter release fixture with 24 rooms, one run per version. First room switch went from 82.1 to 91.4 ms. One-account foreground and minimized PSS both went from 167,692 to 177,852 KiB. Two-account foreground PSS went from 178,056 to 196,452 KiB. Scroll frame p95 was 16.67 ms in both runs. Search p95 including debounce went from 248.1 to 249.5 ms, and idle CPU over 30 s from 2.20% to 2.23% of one core. Both runs completed with an accessibility registry warning on the headless host. A single pair does not establish how much of the memory difference comes from the receipt control.
 

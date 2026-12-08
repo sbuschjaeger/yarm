@@ -29,7 +29,7 @@ use sourceview5::prelude::BufferExt;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
 use tokio::{runtime::Runtime, task::JoinHandle};
 
-type SelectSidebarRoom = Rc<dyn Fn(&Room)>;
+type SelectSidebarRoom = Rc<dyn Fn(Option<&Room>)>;
 
 #[derive(Default)]
 struct State {
@@ -39,13 +39,14 @@ struct State {
     sliding: BTreeMap<String, Arc<matrix_sdk_ui::room_list_service::RoomListService>>,
     accounts: BTreeMap<String, (session::Account, Option<JoinHandle<()>>)>,
     groups: BTreeMap<(String, String), String>,
+    activity: BTreeMap<String, BTreeMap<matrix_sdk::ruma::OwnedRoomId, u64>>,
     recent: std::collections::VecDeque<(String, String)>,
     rooms: BTreeMap<String, Vec<Room>>,
     selected: Option<(String, Room)>,
     drafts: BTreeMap<(String, String), String>,
     timeline: Option<Arc<Timeline>>,
     events: Vec<Arc<matrix_sdk_ui::timeline::TimelineItem>>,
-    pending_route: Option<(String, String, matrix_sdk::ruma::OwnedEventId)>,
+    pending_route: Option<(String, String, Option<matrix_sdk::ruma::OwnedEventId>)>,
     view_focus: Option<backend::Focus>,
     hold_unread: bool,
     read_boundary: Option<matrix_sdk::ruma::OwnedEventId>,
@@ -54,6 +55,39 @@ struct State {
     focus_event: Option<matrix_sdk::ruma::OwnedEventId>,
     generation: u64,
     watch: Option<JoinHandle<()>>,
+    subscribing: Option<JoinHandle<()>>,
+}
+
+impl State {
+    fn take_notification_room(
+        &mut self,
+        account: &str,
+        rooms: &[Room],
+    ) -> Option<(Room, Option<matrix_sdk::ruma::OwnedEventId>)> {
+        let (owner, id, _) = self.pending_route.as_ref()?;
+        if owner != account {
+            return None;
+        }
+        let room = rooms
+            .iter()
+            .find(|room| room.room_id().as_str() == id)?
+            .clone();
+        let (_, _, event) = self.pending_route.take()?;
+        Some((room, event))
+    }
+    fn subscribe_selected(&mut self, runtime: &Runtime) {
+        if let Some(task) = self.subscribing.take() {
+            task.abort();
+        }
+        if let Some((owner, room)) = &self.selected
+            && let Some(service) = self.sliding.get(owner).cloned()
+        {
+            let id = room.room_id().to_owned();
+            self.subscribing = Some(runtime.spawn(async move {
+                service.set_room_subscriptions(&[&id]).await;
+            }));
+        }
+    }
 }
 
 const APP_NAME: &str = "YARM: Yet Another Rust Matrix Client";
@@ -93,13 +127,20 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         &css,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+    let state = Rc::new(RefCell::new(State::default()));
     let workspace = resume::Workspace::default();
     app.connect_shutdown(glib::clone!(
         #[strong]
         workspace,
-        move |_| workspace.flush()
+        #[strong]
+        state,
+        move |_| {
+            for (owner, times) in std::mem::take(&mut state.borrow_mut().activity) {
+                workspace.change(&owner, |saved| saved.activity = times);
+            }
+            workspace.flush();
+        }
     ));
-    let state = Rc::new(RefCell::new(State::default()));
     let (tx, mut rx) = futures_channel::mpsc::channel(32);
     runtime.spawn(session::resume(tx.clone()));
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -805,6 +846,9 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                 model.remove_all();
                 buffer.set_text("");
                 compose_row.set_visible(false);
+                if let Some(select) = &s.select_sidebar_room {
+                    select(None);
+                }
                 content_stack.set_visible_child_name("welcome");
                 heading.set_text("YARM");
                 info.set_visible(false);
@@ -861,23 +905,6 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             }
             let client = room.client();
             let account_id = client.user_id().unwrap().as_str();
-            let switching = state
-                .borrow()
-                .selected
-                .as_ref()
-                .is_none_or(|(a, r)| a != account_id || r.room_id() != room.room_id());
-            let target = target.or_else(|| {
-                if switching {
-                    workspace
-                        .get(account_id, |s| {
-                            s.anchors.get(room.room_id().as_str()).cloned()
-                        })
-                        .flatten()
-                        .map(backend::Focus::Event)
-                } else {
-                    None
-                }
-            });
             if let Some(backend::Focus::Event(id)) = &target {
                 workspace.change(account_id, |s| {
                     s.anchors.insert(room.room_id().to_string(), id.clone());
@@ -983,19 +1010,10 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             newer.set_sensitive(matches!(target, Some(backend::Focus::Event(_))));
             latest.set_sensitive(true);
             if let Some(select) = &s.select_sidebar_room {
-                select(&room);
+                select(Some(&room));
             }
             s.selected = Some((account, room.clone()));
-            if let Some(service) = s
-                .sliding
-                .get(room.client().user_id().unwrap().as_str())
-                .cloned()
-            {
-                let id = room.room_id().to_owned();
-                runtime.spawn(async move {
-                    service.set_room_subscriptions(&[&id]).await;
-                });
-            }
+            s.subscribe_selected(&runtime);
             s.watch = Some(runtime.spawn(backend::watch(room, s.generation, target, tx.clone())));
         }
     ));
@@ -1344,15 +1362,6 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         &status,
     );
     settings.append(&status);
-    let notify = desktop::install(
-        &window,
-        &desktop_options,
-        state.clone(),
-        open.clone(),
-        runtime.clone(),
-        &status,
-        std::path::Path::new("/.flatpak-info").exists(),
-    );
     actions::install(
         &list,
         &window,
@@ -1395,14 +1404,59 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         open.clone(),
         runtime.clone(),
     );
+    let notification_open: search::Open = Rc::new(glib::clone!(
+        #[strong]
+        dismiss_search,
+        #[strong]
+        preferences,
+        #[strong]
+        open,
+        move |room, target| {
+            dismiss_search();
+            preferences.set_visible(false);
+            open(room, target);
+        }
+    ));
+    let notify = desktop::install(
+        &window,
+        &desktop_options,
+        state.clone(),
+        notification_open,
+        runtime.clone(),
+        &status,
+        std::path::Path::new("/.flatpak-info").exists(),
+    );
     let verification_window = window.clone();
     let mut last_restored = 0;
     let mut restored_generation = 0;
     glib::spawn_future_local(async move {
         while let Some(update) = rx.next().await {
             match update {
+                Update::Activity(account, times) => {
+                    let mut s = state.borrow_mut();
+                    if s.accounts.contains_key(&account) {
+                        let current = s.activity.entry(account).or_default();
+                        let mut changed = false;
+                        for (room, ts) in times {
+                            let last = current.entry(room).or_default();
+                            if ts > *last {
+                                *last = ts;
+                                changed = true;
+                            }
+                        }
+                        drop(s);
+                        if changed {
+                            (sidebar.refresh_activity)();
+                        }
+                    }
+                }
                 Update::Sliding(a, service) => {
-                    state.borrow_mut().sliding.insert(a, service);
+                    let mut s = state.borrow_mut();
+                    let selected = s.selected.as_ref().is_some_and(|(owner, _)| owner == &a);
+                    s.sliding.insert(a, service);
+                    if selected {
+                        s.subscribe_selected(&runtime);
+                    }
                 }
                 Update::Notification(a, r, e, b) => {
                     let s = state.borrow();
@@ -1430,7 +1484,11 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         && !state.borrow().accounts.contains_key(&name)
                     {
                         match runtime.spawn_blocking(move || resume::File::load(id)).await {
-                            Ok(Ok((file, saved))) => {
+                            Ok(Ok((file, mut saved))) => {
+                                state
+                                    .borrow_mut()
+                                    .activity
+                                    .insert(name.clone(), std::mem::take(&mut saved.activity));
                                 if restored {
                                     restore_view = Some(saved.clone());
                                 }
@@ -1491,6 +1549,10 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     drop(s);
                     refresh_accounts();
                     (sidebar.refresh)();
+                    let pending = state.borrow_mut().take_notification_room(&name, &rooms);
+                    if let Some((room, event)) = pending {
+                        open(room, event.map(backend::Focus::Event));
+                    }
                     if !paused && let Some(saved) = restore_view {
                         for id in &saved.tabs {
                             if let Some(r) = rooms.iter().find(|r| r.room_id().as_str() == id) {
@@ -1505,14 +1567,9 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                                 .find(|r| Some(r.room_id().as_str()) == saved.active.as_deref())
                         {
                             last_restored = saved.selected_at;
-                            open(
-                                r.clone(),
-                                saved
-                                    .anchors
-                                    .get(r.room_id().as_str())
-                                    .cloned()
-                                    .map(backend::Focus::Event),
-                            );
+                            open(r.clone(), None);
+                            state.borrow_mut().focus_event =
+                                saved.anchors.get(r.room_id().as_str()).cloned();
                             restored_generation = state.borrow().generation;
                             workspace.change(&name, |s| s.selected_at = saved.selected_at);
                             if let Some((id, root)) = saved.thread
@@ -1549,6 +1606,9 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                                         .text(&buffer.start_iter(), &buffer.end_iter(), true)
                                         .to_string(),
                                 );
+                            }
+                            if let Some(select) = &s.select_sidebar_room {
+                                select(None);
                             }
                             s.generation += 1;
                             if let Some(t) = s.watch.take() {
@@ -1591,6 +1651,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     }
                     s.sliding.remove(&name);
                     s.rooms.remove(&name);
+                    s.activity.remove(&name);
                     s.offline.remove(&name);
                     s.silenced.remove(&name);
                     s.groups.retain(|(a, _), _| a != &name);
@@ -1602,6 +1663,9 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                             w.abort();
                         }
                         s.selected = None;
+                        if let Some(select) = &s.select_sidebar_room {
+                            select(None);
+                        }
                         s.timeline = None;
                         s.events.clear();
                         buffer.set_text("");
@@ -1628,13 +1692,15 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     if !s.accounts.contains_key(&account) {
                         continue;
                     }
-                    if online {
-                        s.offline.remove(&account);
+                    let changed = if online {
+                        s.offline.remove(&account)
                     } else {
-                        s.offline.insert(account.clone());
-                    }
+                        s.offline.insert(account.clone())
+                    };
                     drop(s);
-                    (sidebar.refresh)();
+                    if changed {
+                        (sidebar.refresh)();
+                    }
                     status.set_text(&format!(
                         "{account} {}",
                         if online { "connected" } else { "offline" }
@@ -1691,7 +1757,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     s.timeline = Some(t);
                     let focus = s.focus_event.take();
                     if let Some((_, room)) = &s.selected {
-                        timeline_view::update(&model, &s.events, &lines, room);
+                        timeline_view::update(&model, &s.events, &lines, room, s.timeline.as_ref());
                     }
                     if let Some(id) = focus {
                         if let Some(index) = lines.iter().position(|item| {
@@ -1725,8 +1791,14 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                                     move || select.set_selected(gtk::INVALID_LIST_POSITION),
                                 );
                             }
-                        } else {
+                        } else if s.view_focus.is_some() {
                             status.set_text("The requested event is unavailable");
+                        } else if !lines.is_empty() {
+                            list.scroll_to(
+                                lines.len() as u32 - 1,
+                                gtk::ListScrollFlags::NONE,
+                                None,
+                            );
                         }
                     } else if at_live_end && changed_last && !lines.is_empty() {
                         list.scroll_to(lines.len() as u32 - 1, gtk::ListScrollFlags::NONE, None);
@@ -1777,22 +1849,11 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         continue;
                     }
                     let mut s = state.borrow_mut();
-                    let route = s.pending_route.as_ref().and_then(|(a, r, e)| {
-                        if a != &account {
-                            return None;
-                        }
-                        joined
-                            .iter()
-                            .find(|room| room.room_id().as_str() == r)
-                            .map(|room| (room.clone(), e.clone()))
-                    });
-                    if route.is_some() {
-                        s.pending_route = None;
-                    }
+                    let route = s.take_notification_room(&account, &joined);
                     s.rooms.insert(account, joined);
                     drop(s);
                     if let Some((room, event)) = route {
-                        open(room, Some(backend::Focus::Event(event)));
+                        open(room, event.map(backend::Focus::Event));
                     }
 
                     (sidebar.refresh)();

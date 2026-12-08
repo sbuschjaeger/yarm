@@ -35,5 +35,8 @@ make install-files PREFIX=%{_prefix} DESTDIR=%{buildroot}
 %{_datadir}/icons/hicolor/*/apps/org.example.MatrixNativeDev.*
 
 %changelog
+* Tue Dec 08 2026 Sebastian Buschjäger <sbuschjaeger@users.noreply.github.com> - 0.1.1-1
+- Update live history, reactions, notifications, sidebar grouping and session renewal.
+
 * Sat Dec 05 2026 Sebastian Buschjäger <sbuschjaeger@users.noreply.github.com> - 0.1.0-1
 - Initial Fedora package.

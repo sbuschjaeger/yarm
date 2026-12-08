@@ -1,8 +1,14 @@
+mod bulk_move;
 use crate::{State, backend::room_name, search::Open};
 use gtk::{glib, prelude::*};
 use matrix_sdk::Room;
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    sync::Arc,
+};
 use tokio::runtime::Runtime;
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -92,38 +98,80 @@ async fn matrix_layout(
     Ok(placements)
 }
 impl Layout {
-    fn compare(&self, a: &Room, b: &Room) -> std::cmp::Ordering {
-        match self.sort {
-            1 => b.recency_stamp().cmp(&a.recency_stamp()),
-            2 => room_name(a)
-                .to_lowercase()
-                .cmp(&room_name(b).to_lowercase()),
-            3 => b.num_unread_messages().cmp(&a.num_unread_messages()),
-            _ => self.placement(a).1.cmp(&self.placement(b).1),
+    fn sort_rooms(&self, state: &State, rooms: &mut [&Room]) {
+        if self.sort == 1 {
+            rooms.sort_by_cached_key(|room| {
+                let stamp = state
+                    .activity
+                    .get(room.client().user_id().unwrap().as_str())
+                    .and_then(|times| times.get(room.room_id()).copied())
+                    .max(room.latest_event_timestamp().map(|ts| u64::from(ts.get())));
+                std::cmp::Reverse((
+                    room.is_marked_unread()
+                        || room.num_unread_messages() > 0
+                        || room.num_unread_mentions() > 0
+                        || room.num_unread_notifications() > 0,
+                    stamp,
+                    room.recency_stamp(),
+                ))
+            });
+        } else if self.sort == 2 {
+            rooms.sort_by_cached_key(|r| {
+                (
+                    room_name(r).to_lowercase(),
+                    r.room_id().to_owned(),
+                    r.client().user_id().map(ToOwned::to_owned),
+                )
+            });
+        } else if self.sort == 3 {
+            rooms.sort_by_cached_key(|r| {
+                std::cmp::Reverse(r.num_unread_messages().max(r.num_unread_notifications()))
+            });
+        } else {
+            rooms.sort_by(|a, b| {
+                self.placement(a)
+                    .1
+                    .cmp(&self.placement(b).1)
+                    .then_with(|| a.room_id().cmp(b.room_id()))
+                    .then_with(|| a.client().user_id().cmp(&b.client().user_id()))
+            });
         }
-        .then_with(|| a.room_id().cmp(b.room_id()))
     }
-    fn move_relative(&mut self, state: &State, room: &Room, target: &Room, after: bool) {
-        let group = self.placement(target).0;
-        let same = |a: &Room, b: &Room| {
-            a.room_id() == b.room_id() && a.client().user_id() == b.client().user_id()
-        };
-        if same(room, target) {
-            return;
-        }
+    fn move_rooms(
+        &mut self,
+        state: &State,
+        rooms: &[Room],
+        group: String,
+        relative: Option<(&Room, bool)>,
+    ) -> bool {
+        let moving: BTreeSet<_> = rooms.iter().map(room_key).collect();
         let mut order: Vec<_> = state
             .rooms
             .values()
             .flatten()
-            .filter(|r| self.placement(r).0 == group && !same(r, room))
+            .filter(|room| self.placement(room).0 == group && !moving.contains(&room_key(room)))
             .collect();
-        order.sort_by(|a, b| self.compare(a, b));
-        if let Some(index) = order.iter().position(|r| same(r, target)) {
-            order.insert(index + usize::from(after), room);
-            for (i, r) in order.iter().enumerate() {
-                self.place(r, group.clone(), i as i64);
-            }
+        self.sort_rooms(state, &mut order);
+        let index = if let Some((target, after)) = relative {
+            let Some(i) = order.iter().position(|r| {
+                r.room_id() == target.room_id() && r.client().user_id() == target.client().user_id()
+            }) else {
+                return false;
+            };
+            i + usize::from(after)
+        } else {
+            order.len()
+        };
+        for (i, room) in order[..index]
+            .iter()
+            .copied()
+            .chain(rooms.iter())
+            .chain(order[index..].iter().copied())
+            .enumerate()
+        {
+            self.place(room, group.clone(), i as i64);
         }
+        true
     }
     fn placement(&self, room: &Room) -> (String, i64) {
         self.placements
@@ -144,8 +192,78 @@ enum Row {
     Header(String),
     Room(Room),
 }
+fn mark_active(line: &gtk::Widget, row: Option<&Row>, active: &gtk::gio::SimpleAction) {
+    if matches!(row,Some(Row::Room(room)) if active.state()==Some(room_key(room).to_variant())) {
+        line.add_css_class("active-room");
+    } else {
+        line.remove_css_class("active-room");
+    }
+}
+
+fn room_key(room: &Room) -> (String, String) {
+    (
+        room.client().user_id().unwrap().to_string(),
+        room.room_id().to_string(),
+    )
+}
+
+fn selected_rooms(rows: &[Row], selection: &gtk::MultiSelection) -> Vec<Room> {
+    let set = selection.selection();
+    (0..set.size() as u32)
+        .filter_map(|n| match rows.get(set.nth(n) as usize) {
+            Some(Row::Room(room)) => Some(room.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+enum DragRows {
+    Group(String),
+    Rooms(Vec<Room>),
+}
+
+impl Row {
+    fn same_identity(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Header(a), Self::Header(b)) => a == b,
+            (Self::Room(a), Self::Room(b)) => {
+                a.room_id() == b.room_id() && a.client().user_id() == b.client().user_id()
+            }
+            _ => false,
+        }
+    }
+}
+fn changed_runs(
+    range: std::ops::Range<usize>,
+    unchanged: impl Fn(usize) -> bool,
+    mut replace: impl FnMut(std::ops::Range<usize>),
+) {
+    let end = range.end;
+    let mut start = range.start;
+    for i in range {
+        if unchanged(i) {
+            if start < i {
+                replace(start..i);
+            }
+            start = i + 1;
+        }
+    }
+    if start < end {
+        replace(start..end);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn separate_badge_changes_preserve_intervening_rooms() {
+    let mut replaced = Vec::new();
+    changed_runs(1..7, |i| matches!(i, 3..=5), |run| replaced.push(run));
+    assert_eq!(replaced, [1..3, 6..7]);
+}
+
 pub(super) struct Sidebar {
     pub refresh: Rc<dyn Fn()>,
+    pub refresh_activity: Rc<dyn Fn()>,
     pub forget: Rc<dyn Fn(&str)>,
 }
 fn install_resizer(pane: &adw::OverlaySplitView, side: &gtk::Box) {
@@ -334,12 +452,11 @@ pub(super) fn install(
     unread.set_widget_name("rooms-unread-only");
     tools.append(&sort);
     let model = gtk::StringList::new(&[]);
-    let selection = gtk::SingleSelection::new(Some(model.clone()));
-    selection.set_autoselect(false);
+    let selection = gtk::MultiSelection::new(Some(model.clone()));
     let factory = gtk::SignalListItemFactory::new();
     let list = gtk::ListView::new(Some(selection.clone()), Some(factory.clone()));
     list.set_widget_name("room-list");
-    list.set_single_click_activate(true);
+
     side.append(
         &gtk::ScrolledWindow::builder()
             .child(&list)
@@ -350,14 +467,23 @@ pub(super) fn install(
     install_resizer(pane, &side);
     let layout = Rc::new(RefCell::new(Layout::default()));
     let rows = Rc::new(RefCell::new(Vec::new()));
+    let active = gtk::gio::SimpleAction::new_stateful("active-room", None, &("", "").to_variant());
     state.borrow_mut().select_sidebar_room = Some(Rc::new(glib::clone!(
         #[strong]
         rows,
         #[strong]
         selection,
-        move |room: &Room| {
+        #[strong]
+        active,
+        move |room: Option<&Room>| {
+            let Some(room) = room else {
+                active.set_state(&("", "").to_variant());
+                selection.unselect_all();
+                return;
+            };
+            active.set_state(&room_key(room).to_variant());
             if let Some(i) = rows.borrow().iter().position(|row| matches!(row,Row::Room(r) if r.room_id() == room.room_id() && r.client().user_id()==room.client().user_id())) {
-            selection.set_selected(i as u32);
+            selection.select_item(i as u32,true);
         }
         }
     )));
@@ -436,11 +562,12 @@ pub(super) fn install(
             let query = filter.text().to_lowercase();
             let mut labels = Vec::new();
             let mut mapped = Vec::new();
-            let mut grouped = std::collections::BTreeMap::<String, Vec<&Room>>::new();
+            let mut grouped = BTreeMap::<String, Vec<&Room>>::new();
             for r in state.rooms.values().flatten() {
                 if unread.is_active()
                     && !r.is_marked_unread()
                     && r.num_unread_messages() == 0
+                    && r.num_unread_notifications() == 0
                     && r.num_unread_mentions() == 0
                 {
                     continue;
@@ -466,15 +593,11 @@ pub(super) fn install(
                     continue;
                 }
                 let mut rooms = grouped.remove(group).unwrap_or_default();
-                if layout.sort == 2 {
-                    rooms.sort_by_cached_key(|r| {
-                        (room_name(r).to_lowercase(), r.room_id().to_owned())
-                    });
-                } else {
-                    rooms.sort_by(|a, b| layout.compare(a, b));
-                }
+                layout.sort_rooms(&state, &mut rooms);
                 for room in rooms {
-                    let count = room.num_unread_messages();
+                    let count = room
+                        .num_unread_messages()
+                        .max(room.num_unread_notifications());
                     let mentions = room.num_unread_mentions();
                     let badge = if mentions > 0 {
                         format!(" · {count} unread · {mentions} mentions")
@@ -486,51 +609,67 @@ pub(super) fn install(
                         String::new()
                     };
                     labels.push(format!(
-                        "{}{}{}\n{}{}",
-                        room_name(room),
-                        badge,match room.cached_user_defined_notification_mode(){Some(matrix_sdk::notification_settings::RoomNotificationMode::Mute)=>" · muted",Some(matrix_sdk::notification_settings::RoomNotificationMode::MentionsAndKeywordsOnly)=>" · mentions only",_=>""},
-                        room.client().user_id().unwrap(), if state.offline.contains(room.client().user_id().unwrap().as_str()) {"\noffline"} else {""}
-                    ));
+                           "{}{}{}\n{}{}",
+                           room_name(room),
+                           badge,match room.cached_user_defined_notification_mode(){Some(matrix_sdk::notification_settings::RoomNotificationMode::Mute)=>" · muted",Some(matrix_sdk::notification_settings::RoomNotificationMode::MentionsAndKeywordsOnly)=>" · mentions only",_=>""},
+                           room.client().user_id().unwrap(), if state.offline.contains(room.client().user_id().unwrap().as_str()) {"\noffline"} else {""}
+                       ));
                     mapped.push(Row::Room(room.clone()));
                 }
             }
-            let selected = rows
-                .borrow()
-                .get(selection.selected() as usize)
-                .and_then(|previous| {
-                    mapped.iter().position(|current| match (previous, current) {
-                        (Row::Header(a), Row::Header(b)) => a == b,
-                        (Row::Room(a), Row::Room(b)) => {
-                            a.room_id() == b.room_id()
-                                && a.client().user_id() == b.client().user_id()
-                        }
-                        _ => false,
-                    })
-                });
-            *rows.borrow_mut() = mapped;
-            let previous = model.n_items() as usize;
+            let previous_rows = rows.replace(mapped);
+            let current_rows = rows.borrow();
+            let previous = previous_rows.len();
             let common = previous.min(labels.len());
             let same = |i: usize, j: usize| {
-                model
-                    .string(i as u32)
-                    .is_some_and(|v| v.as_str() == labels[j])
+                previous_rows[i].same_identity(&current_rows[j])
+                    && model
+                        .string(i as u32)
+                        .is_some_and(|v| v.as_str() == labels[j])
             };
             let start = (0..common).take_while(|&i| same(i, i)).count();
+            if start == previous && start == labels.len() {
+                return;
+            }
+            let selected: BTreeSet<_> = selected_rooms(&previous_rows, &selection)
+                .iter()
+                .map(room_key)
+                .collect();
             let tail = (0..common - start)
                 .take_while(|&i| same(previous - i - 1, labels.len() - i - 1))
                 .count();
-            if start + tail != previous || start + tail != labels.len() {
+            let end = labels.len() - tail;
+            let splice = |start: usize, removed: usize, end: usize| {
                 model.splice(
                     start as u32,
-                    (previous - start - tail) as u32,
-                    &labels[start..labels.len() - tail]
+                    removed as u32,
+                    &labels[start..end]
                         .iter()
                         .map(String::as_str)
                         .collect::<Vec<_>>(),
                 );
+            };
+            if previous != labels.len() {
+                splice(start, previous - start - tail, end);
+            } else {
+                // A sync can update badges in several rooms at once. Keep unchanged
+                // items between those updates bound, including their avatars and menus.
+                changed_runs(
+                    start..end,
+                    |i| same(i, i),
+                    |run| splice(run.start, run.len(), run.end),
+                );
             }
-            if let Some(index) = selected {
-                selection.set_selected(index as u32);
+            if !selected.is_empty() {
+                let restored = gtk::Bitset::new_empty();
+                for (i, row) in current_rows.iter().enumerate() {
+                    if let Row::Room(room) = row
+                        && selected.contains(&room_key(room))
+                    {
+                        restored.add(i as u32);
+                    }
+                }
+                selection.set_selection(&restored, &gtk::Bitset::new_range(0, model.n_items()));
             }
         }
     ));
@@ -576,11 +715,24 @@ pub(super) fn install(
         }
     ));
     let compact = compact.clone();
+    let active_for_setup = active.clone();
+    let rows_for_setup = rows.clone();
     factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 9);
         line.set_margin_start(10);
         line.set_margin_end(10);
+        let weak_item = item.downgrade();
+        let rows = rows_for_setup.clone();
+        let signal = active_for_setup.connect_state_notify(move |active| {
+            if let Some(item) = weak_item.upgrade()
+                && let Some(line) = item.child()
+            {
+                mark_active(&line, rows.borrow().get(item.position() as usize), active);
+            }
+        });
+        let active = active_for_setup.clone();
+        line.add_weak_ref_notify_local(move || active.disconnect(signal));
         line.add_css_class("sidebar-line");
         let avatar = adw::Avatar::new(30, None, true);
         compact
@@ -652,8 +804,10 @@ pub(super) fn install(
             line.set_opacity(1.0);
             label.set_text(&caption);
             line.set_tooltip_text(None);
+            mark_active(&line, rows.borrow().get(item.position() as usize), &active);
             match rows.borrow().get(item.position() as usize) {
                 Some(Row::Room(room)) => {
+                    item.set_selectable(true);
                     line.set_widget_name("room-item");
                     let name = room_name(room);
                     avatar.set_text(Some(&name));
@@ -667,7 +821,9 @@ pub(super) fn install(
                     label.remove_css_class("heading");
                     let offline = caption.ends_with("\noffline");
                     line.set_opacity(if offline { 0.52 } else { 1.0 });
-                    let count = room.num_unread_messages();
+                    let count = room
+                        .num_unread_messages()
+                        .max(room.num_unread_notifications());
                     let mentions = room.num_unread_mentions();
                     let unread = count > 0 || mentions > 0 || room.is_marked_unread();
                     let owner = room.client().user_id().unwrap().to_string();
@@ -706,6 +862,7 @@ pub(super) fn install(
                     edit.set_visible(false);
                 }
                 Some(Row::Header(group)) => {
+                    item.set_selectable(false);
                     line.set_widget_name(&format!("room-group-{group}"));
                     avatar.set_visible(false);
                     edit.set_visible(!group.is_empty());
@@ -880,6 +1037,36 @@ pub(super) fn install(
             }
         }
     ));
+    let bulk = gtk::Button::with_label("Move conversations to group…");
+    bulk.set_widget_name("bulk-move");
+    tools.append(&bulk);
+    bulk.connect_clicked(glib::clone!(
+        #[strong]
+        rows,
+        #[strong]
+        selection,
+        #[strong]
+        state,
+        #[strong]
+        layout,
+        #[strong]
+        save,
+        #[weak]
+        pop,
+        move |button| {
+            let Some(window) = button.root().and_downcast::<gtk::Window>() else {
+                return;
+            };
+            pop.popdown();
+            let selected = selected_rooms(&rows.borrow(), &selection);
+            let keys = if selected.len() > 1 {
+                selected.iter().map(room_key).collect()
+            } else {
+                BTreeSet::new()
+            };
+            bulk_move::present(&window, state.clone(), layout.clone(), save.clone(), keys);
+        }
+    ));
     let import = gtk::Button::with_label("Import Element groups and order");
     import.set_widget_name("import-room-layout");
     import.set_tooltip_text(Some(
@@ -982,8 +1169,11 @@ pub(super) fn install(
             ));
         }
     ));
-    let dragging = Rc::new(RefCell::new(None::<Row>));
+    let anchor = Rc::new(RefCell::new(None::<(String, String)>));
+    let dragging = Rc::new(RefCell::new(None::<DragRows>));
     factory.connect_setup(glib::clone!(
+        #[strong]
+        selection,
         #[strong]
         rows,
         #[strong]
@@ -995,9 +1185,74 @@ pub(super) fn install(
         move |_, object| {
             let item = object.downcast_ref::<gtk::ListItem>().unwrap();
             let widget = item.child().unwrap();
+            let click = gtk::GestureClick::new();
+            click.set_button(1);
+            click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            click.connect_pressed(glib::clone!(
+                #[weak] item,
+                #[strong] anchor,
+                #[strong] rows,
+                #[strong] selection,
+                move |gesture, _, _, _| {
+                    use gtk::gdk::ModifierType as M;
+                    let rows = rows.borrow();
+                    let index = item.position();
+                    let Some(Row::Room(room)) = rows.get(index as usize) else {return};
+                    let modifiers = gesture.current_event_state();
+                    let extend = modifiers.contains(M::SHIFT_MASK);
+                    let toggle = modifiers.contains(M::CONTROL_MASK);
+                    if extend || toggle {
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                        if extend {
+                            let first = anchor.borrow().as_ref().and_then(|(owner,id)|
+                                rows.iter().position(|row| matches!(row, Row::Room(r) if r.room_id().as_str()==id && r.client().user_id().unwrap().as_str()==owner))
+                            ).unwrap_or(index as usize) as u32;
+                            let wanted = if toggle {selection.selection()} else {gtk::Bitset::new_empty()};
+                            for pos in first.min(index)..=first.max(index) {
+                                if matches!(rows[pos as usize],Row::Room(_)) {wanted.add(pos);}
+                            }
+                            selection.set_selection(&wanted,&gtk::Bitset::new_range(0,rows.len() as u32));
+                        } else if selection.is_selected(index) {
+                            selection.unselect_item(index);
+                        } else {
+                            selection.select_item(index,false);
+                        }
+                    }
+                    if !extend {*anchor.borrow_mut() = Some(room_key(room));}
+                }
+            ));
+            click.connect_released(glib::clone!(
+                #[weak]
+                item,
+                #[weak]
+                widget,
+                move |gesture, count, x, y| {
+                    use gtk::gdk::ModifierType as M;
+                    if count != 1
+                        || gesture
+                            .current_event_state()
+                            .intersects(M::CONTROL_MASK | M::SHIFT_MASK)
+                        || widget.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|w| {
+                            w.is::<gtk::MenuButton>()
+                                || w.ancestor(gtk::MenuButton::static_type()).is_some()
+                        })
+                    {
+                        return;
+                    }
+                    if let Some(list) = widget
+                        .ancestor(gtk::ListView::static_type())
+                        .and_downcast::<gtk::ListView>()
+                    {
+                        list.emit_by_name::<()>("activate", &[&item.position()]);
+                    }
+                }
+            ));
+            widget.add_controller(click);
             let source = gtk::DragSource::new();
             source.set_actions(gtk::gdk::DragAction::MOVE);
             source.connect_prepare(glib::clone!(
+                #[strong]
+                selection,
                 #[weak]
                 item,
                 #[strong]
@@ -1007,7 +1262,14 @@ pub(super) fn install(
                 #[upgrade_or]
                 None,
                 move |_, _, _| {
-                    *dragging.borrow_mut() = rows.borrow().get(item.position() as usize).cloned();
+                    let rows = rows.borrow();
+                    *dragging.borrow_mut() = Some(match rows.get(item.position() as usize)? {
+                        Row::Header(group) => DragRows::Group(group.clone()),
+                        Row::Room(_) if selection.is_selected(item.position()) => {
+                            DragRows::Rooms(selected_rooms(&rows, &selection))
+                        }
+                        Row::Room(room) => DragRows::Rooms(vec![room.clone()]),
+                    });
                     Some(gtk::gdk::ContentProvider::for_value(
                         &"matrix-native-sidebar".to_value(),
                     ))
@@ -1072,7 +1334,7 @@ pub(super) fn install(
                     };
                     let mut data = layout.borrow_mut();
                     match (src, target) {
-                        (Row::Header(a), Row::Header(b)) if a != b => {
+                        (DragRows::Group(a), Row::Header(b)) if a != b => {
                             let Some(from) = data.groups.iter().position(|g| g.name == a) else {
                                 return false;
                             };
@@ -1084,11 +1346,21 @@ pub(super) fn install(
                                 .unwrap_or(data.groups.len());
                             data.groups.insert(index, g);
                         }
-                        (Row::Room(room), Row::Header(group)) => data.place(&room, group, i64::MAX),
-                        (Row::Room(room), Row::Room(target)) => {
+                        (DragRows::Rooms(rooms), Row::Header(group)) => {
+                            data.move_rooms(&state.borrow(), &rooms, group, None);
+                        }
+                        (DragRows::Rooms(rooms), Row::Room(target)) => {
                             let after =
                                 item.child().is_some_and(|w| y > f64::from(w.height()) / 2.);
-                            data.move_relative(&state.borrow(), &room, &target, after);
+                            let group = data.placement(&target).0;
+                            if !data.move_rooms(
+                                &state.borrow(),
+                                &rooms,
+                                group,
+                                Some((&target, after)),
+                            ) {
+                                return false;
+                            }
                             drop(data);
                             sort.set_selected(0);
                             save();
@@ -1105,6 +1377,17 @@ pub(super) fn install(
         }
     ));
     Sidebar {
+        refresh_activity: Rc::new(glib::clone!(
+            #[strong]
+            refresh,
+            #[strong]
+            layout,
+            move || {
+                if layout.borrow().sort == 1 {
+                    refresh();
+                }
+            }
+        )),
         refresh,
         forget: Rc::new(move |account| {
             if layout.borrow_mut().placements.remove(account).is_some() {

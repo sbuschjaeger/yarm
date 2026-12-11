@@ -127,7 +127,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
             buf.text(&buf.start_iter(), &buf.end_iter(), false) == "restart room draft"
                 && reply.text() == "restart thread draft"
         })?;
-        assert!(get("history-forward").is_sensitive());
+        assert!(!get("history-forward").is_sensitive());
         assert!(
             get("room-details-text")
                 .downcast::<gtk::Label>()
@@ -261,6 +261,87 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         "First room switch {:.1} ms",
         switch.elapsed().as_secs_f64() * 1000.
     );
+    if let Ok(other_id) = env::var("MATRIX_TEST_ACTIVITY_ROOM") {
+        let has_body = |body: &str| {
+            messages
+                .model()
+                .unwrap()
+                .iter::<glib::Object>()
+                .filter_map(Result::ok)
+                .filter_map(|obj| obj.downcast::<glib::BoxedAnyObject>().ok())
+                .any(|o| timeline_view::has_body(&o, body))
+        };
+        wait(|| has_body("Earlier conversation 0") && has_body("feasibility review"))?;
+        let order = get("room-order").downcast::<gtk::DropDown>().unwrap();
+        order.set_selected(1);
+        let remote = runtime.block_on(session::login(
+            format!("http://127.0.0.1:{}", env::var("MATRIX_TEST_PORT")?),
+            "peer".into(),
+            env::var("MATRIX_TEST_SECOND_PASSWORD")?,
+            false,
+            false,
+            None,
+        ))?;
+        runtime.block_on(remote.client.sync_once(Default::default()))?;
+        for (id, text) in [
+            (env::var("MATRIX_TEST_ROOM")?, "Live in the open room"),
+            (other_id, "Unread room moves up"),
+        ] {
+            let room = remote
+                .client
+                .get_room(&matrix_sdk::ruma::RoomId::parse(id)?)
+                .ok_or("Missing activity fixture")?;
+            let sent = runtime.block_on(async {
+                room.send(
+                    matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
+                        text,
+                    ),
+                )
+                .await
+            })?;
+            if text == "Live in the open room" {
+                wait(|| has_body(text))?;
+                use matrix_sdk::ruma::events::{
+                    reaction::ReactionEventContent, relation::Annotation,
+                };
+                runtime.block_on(async {
+                    room.send(ReactionEventContent::new(Annotation::new(
+                        sent.response.event_id,
+                        "👍".into(),
+                    )))
+                    .await
+                })?;
+                let reaction =
+                    || widget(messages.upcast_ref(), "reaction-chip").and_downcast::<gtk::Button>();
+                wait(|| {
+                    reaction()
+                        .is_some_and(|b| b.tooltip_text().as_deref() == Some("@peer:localhost"))
+                })?;
+                reaction().unwrap().emit_clicked();
+                wait(|| {
+                    reaction().is_some_and(|b| {
+                        b.label().as_deref() == Some("👍 2")
+                            && b.tooltip_text().is_some_and(|names| {
+                                names.contains("@probe:localhost")
+                                    && names.contains("@peer:localhost")
+                            })
+                    })
+                })?;
+            } else {
+                wait(|| {
+                    model
+                        .item(1)
+                        .and_downcast::<gtk::StringObject>()
+                        .is_some_and(|s| {
+                            s.string().starts_with("Activity ordering")
+                                && s.string().contains("unread")
+                        })
+                })?;
+            }
+        }
+        runtime.block_on(remote.remove())?;
+        order.set_selected(0);
+    }
     if env::var_os("MATRIX_TEST_RESIZE").is_some() {
         win.present();
         win.fullscreen();
@@ -592,28 +673,28 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         .downcast::<gtk::Button>()
         .unwrap()
         .emit_clicked();
-    let selection = model.clone().downcast::<gtk::SingleSelection>().unwrap();
-    selection.set_selected(row_for("@probe:localhost").unwrap());
+    let selection = model.clone().downcast::<gtk::MultiSelection>().unwrap();
+    selection.select_item(row_for("@probe:localhost").unwrap(), true);
+    fn find(w: &gtk::Widget, account: &str, room: &str) -> Option<gtk::Widget> {
+        if w.widget_name() == "room-item"
+            && w.tooltip_text()
+                .is_some_and(|s| s.contains(account) && s.starts_with(room))
+        {
+            return Some(w.clone());
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            if let Some(row) = find(&c, account, room) {
+                return Some(row);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
     let drop_room = |account: &str,
                      group: &str,
                      neighbor: Option<(&str, bool)>|
      -> Result<(), backend::Failure> {
-        fn find(w: &gtk::Widget, account: &str, room: &str) -> Option<gtk::Widget> {
-            if w.widget_name() == "room-item"
-                && w.tooltip_text()
-                    .is_some_and(|s| s.contains(account) && s.starts_with(room))
-            {
-                return Some(w.clone());
-            }
-            let mut child = w.first_child();
-            while let Some(c) = child {
-                if let Some(row) = find(&c, account, room) {
-                    return Some(row);
-                }
-                child = c.next_sibling();
-            }
-            None
-        }
         let index = row_for(account).unwrap();
         rooms.scroll_to(index, gtk::ListScrollFlags::NONE, None);
         wait(|| find(rooms.upcast_ref(), account, &fixture_name).is_some())?;
@@ -635,7 +716,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
             Some((other, _)) => find(rooms.upcast_ref(), other, &fixture_name),
             None => widget(rooms.upcast_ref(), &name),
         };
-        wait(|| target().is_some())?;
+        wait(|| target().is_some_and(|w| w.height() > 0))?;
         let target = target().unwrap();
         let y = if neighbor.is_some_and(|(_, after)| after) {
             f64::from(target.height())
@@ -658,6 +739,118 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         ));
         Ok(())
     };
+    {
+        let bulk_start = Instant::now();
+        get("bulk-move")
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        let search = get("bulk-search").downcast::<gtk::SearchEntry>().unwrap();
+        let choices = get("bulk-list");
+        wait(|| choices.is_mapped())?;
+        eprintln!(
+            "Bulk move picker mapped in {:.1} ms",
+            bulk_start.elapsed().as_secs_f64() * 1000.
+        );
+        fn choice(w: &gtk::Widget, label: &str) -> Option<gtk::CheckButton> {
+            if let Some(check) = w.downcast_ref::<gtk::CheckButton>()
+                && check.label().as_deref() == Some(label)
+            {
+                return Some(check.clone());
+            }
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                if let Some(check) = choice(&c, label) {
+                    return Some(check);
+                }
+                child = c.next_sibling();
+            }
+            None
+        }
+        let apply = get("bulk-apply").downcast::<gtk::Button>().unwrap();
+        for owner in ["@probe:localhost", "@peer:localhost"] {
+            search.set_text(owner);
+            let name = format!("{fixture_name}\n{owner}");
+            let other = if owner == "@probe:localhost" {
+                "@peer:localhost"
+            } else {
+                "@probe:localhost"
+            };
+            wait(|| {
+                choice(&choices, &name).is_some()
+                    && choice(&choices, &format!("{fixture_name}\n{other}")).is_none()
+            })?;
+            choice(&choices, &name).unwrap().set_active(true);
+        }
+        assert_eq!(apply.label().as_deref(), Some("Move (2)"));
+        get("bulk-destination")
+            .downcast::<gtk::DropDown>()
+            .unwrap()
+            .set_selected(1);
+        apply.emit_clicked();
+        let boundary = (0..model.n_items())
+            .position(|i| {
+                model
+                    .item(i)
+                    .and_downcast::<gtk::StringObject>()
+                    .is_some_and(|s| s.string().ends_with(" Ungrouped"))
+            })
+            .unwrap() as u32;
+        for owner in ["@probe:localhost", "@peer:localhost"] {
+            assert!(row_for(owner).unwrap() < boundary);
+        }
+    }
+    if env::var_os("MATRIX_TEST_COMPOSITOR_BUS").is_some() {
+        win.present();
+        win.fullscreen();
+        wait(|| win.is_active() && win.is_fullscreen() && win.width() == 1600)?;
+        let click = |owner: &str, modifier: &str| -> Result<(), backend::Failure> {
+            let row = find(rooms.upcast_ref(), owner, &fixture_name).unwrap();
+            let rect = row.compute_bounds(&win).unwrap();
+            let mut child = std::process::Command::new("/usr/bin/python3")
+                .args(["tests/compositor.py", "click", modifier])
+                .args(
+                    [rect.x() + 30., rect.y() + rect.height() / 2.].map(|v| (v as i32).to_string()),
+                )
+                .spawn()?;
+            wait(|| child.try_wait().ok().flatten().is_some())?;
+            assert!(child.wait()?.success());
+            Ok(())
+        };
+        click("@probe:localhost", "plain")?;
+        click("@peer:localhost", "ctrl")?;
+        assert_eq!(selection.selection().size(), 2, "Ctrl-click adds a room");
+        click("@peer:localhost", "ctrl")?;
+        assert_eq!(selection.selection().size(), 1, "Ctrl-click removes a room");
+        click("@probe:localhost", "plain")?;
+        click("@peer:localhost", "shift")?;
+        assert_eq!(
+            selection.selection().size(),
+            2,
+            "Shift-click selects a range"
+        );
+        let source = find(rooms.upcast_ref(), "@peer:localhost", &fixture_name).unwrap();
+        let coords = [source, get("room-group-")].map(|w| {
+            let r = w.compute_bounds(&win).unwrap();
+            [(r.x() + 30.) as i32, (r.y() + r.height() / 2.) as i32]
+        });
+        let mut drag = std::process::Command::new("/usr/bin/python3")
+            .arg("tests/compositor.py")
+            .args(coords.into_iter().flatten().map(|n| n.to_string()))
+            .spawn()?;
+        wait(|| drag.try_wait().ok().flatten().is_some())?;
+        assert!(drag.wait()?.success());
+        win.unfullscreen();
+    } else {
+        selection.select_item(row_for("@probe:localhost").unwrap(), true);
+        selection.select_item(row_for("@peer:localhost").unwrap(), false);
+        drop_room("@peer:localhost", "", None)?;
+    }
+    for owner in ["@probe:localhost", "@peer:localhost"] {
+        let index = row_for(owner).unwrap();
+        assert!(index > 1 && selection.is_selected(index));
+    }
+    selection.select_item(row_for("@probe:localhost").unwrap(), true);
     drop_room("@probe:localhost", "Personal", None)?;
     let group = get("room-group-Personal");
     widget(&group, "group-remove")
@@ -674,7 +867,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         .emit_clicked();
     drop_room("@probe:localhost", "Personal", None)?;
     assert_eq!(row_for("@probe:localhost"), Some(1));
-    selection.set_selected(0);
+    selection.select_item(0, true);
     rooms.emit_by_name::<()>("activate", &[&0u32]);
     assert!(row_for("@probe:localhost").is_none());
     assert!(row_for("@peer:localhost").is_some());
@@ -710,7 +903,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
     assert!(model.n_items() < expanded);
     rooms.emit_by_name::<()>("activate", &[&index]);
     assert_eq!(model.n_items(), expanded);
-    selection.set_selected(row_for("@peer:localhost").unwrap());
+    selection.select_item(row_for("@peer:localhost").unwrap(), true);
     group_name.set_text("Research");
     drop_room("@peer:localhost", "Research", None)?;
     let before = row_for("@probe:localhost").unwrap();
@@ -1062,7 +1255,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
     assert!(!fields.contains("body"));
     assert_eq!(
         fields.lookup::<String>("default-action")?.as_deref(),
-        Some("app.open-event")
+        Some("app.open-room")
     );
     let target = fields
         .lookup::<(String, String, String)>("default-action-target")?
@@ -1077,6 +1270,23 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         1
     );
     drop(received);
+    gtk::prelude::ActionGroupExt::activate_action(&app, "open-room", Some(&target.to_variant()));
+    wait(|| {
+        get("room-details-text")
+            .downcast::<gtk::Label>()
+            .unwrap()
+            .text()
+            .contains("@peer:localhost")
+            && !get("history-forward").is_sensitive()
+            && messages.model().unwrap().n_items() > 0
+    })?;
+    wait(|| {
+        find(rooms.upcast_ref(), "@peer:localhost", &fixture_name)
+            .is_some_and(|w| w.has_css_class("active-room"))
+    })?;
+    rooms.emit_by_name::<()>("activate", &[&row_for("@probe:localhost").unwrap()]);
+    wait(|| messages.model().unwrap().n_items() > 0)?;
+
     if env::var_os("MATRIX_TEST_HISTORY").is_some() {
         win.present();
         wait(|| win.is_active())?;
@@ -1251,7 +1461,14 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
                 .set_active(true);
         }
         let host = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let new_win = gtk::ApplicationWindow::new(&app);
+        // The preference probe registers application-wide notification actions.
+        // Keep those actions scoped to its own window throughout the restart test.
+        let probe_app = gtk::Application::builder()
+            .application_id("org.example.MatrixNativeDev.PreferenceProbe")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        probe_app.register(gtk::gio::Cancellable::NONE)?;
+        let new_win = gtk::ApplicationWindow::new(&probe_app);
         let _notify = desktop::install(
             &new_win,
             &host,
@@ -1450,22 +1667,15 @@ fn exercise_long_message(
         .downcast::<gtk::Button>()
         .unwrap()
         .emit_clicked();
-    fn reacted(w: &gtk::Widget) -> bool {
-        if w.downcast_ref::<gtk::Label>()
-            .is_some_and(|l| l.text().contains("Edited inline") && l.text().contains("👍"))
-        {
-            return true;
-        }
-        let mut c = w.first_child();
-        while let Some(v) = c {
-            if reacted(&v) {
-                return true;
-            }
-            c = v.next_sibling();
-        }
-        false
-    }
-    wait(|| reacted(&timeline))?;
+    wait(|| widget(&timeline, "reaction-chip").is_some())?;
+    let chip = widget(&timeline, "reaction-chip")
+        .unwrap()
+        .downcast::<gtk::Button>()
+        .unwrap();
+    assert!(chip.label().is_some_and(|label| label.contains("👍")));
+    assert!(chip.tooltip_text().is_some_and(|s| s.contains("@")));
+    chip.emit_clicked();
+    wait(|| widget(&timeline, "reaction-chip").is_none())?;
     Ok(())
 }
 
@@ -1706,6 +1916,16 @@ fn conversation_flows(
         .unwrap()
         .downcast::<gtk::MenuButton>()
         .unwrap();
+    let heading = read.parent().unwrap().downcast::<gtk::Box>().unwrap();
+    assert_eq!(heading.orientation(), gtk::Orientation::Horizontal);
+    assert!(
+        heading
+            .first_child()
+            .unwrap()
+            .next_sibling()
+            .unwrap()
+            .is::<gtk::Label>()
+    );
     read.popup();
     wait(|| {
         widget(read.upcast_ref(), "receipt-readers")

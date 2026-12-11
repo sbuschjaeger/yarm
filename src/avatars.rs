@@ -39,9 +39,8 @@ impl Avatars {
         uri: Option<OwnedMxcUri>,
         current: impl Fn() -> bool + 'static,
     ) {
-        avatar.set_custom_image(gdk::Paintable::NONE);
-        let Some(uri) = uri else { return };
-        let Some(owner) = client.user_id().map(ToString::to_string) else {
+        let (Some(uri), Some(owner)) = (uri, client.user_id().map(ToString::to_string)) else {
+            avatar.set_custom_image(gdk::Paintable::NONE);
             return;
         };
         if let Some((_, _, texture)) = self
@@ -53,6 +52,7 @@ impl Avatars {
             avatar.set_custom_image(Some(texture));
             return;
         }
+        avatar.set_custom_image(gdk::Paintable::NONE);
         let loader = self.clone();
         let weak = avatar.downgrade();
         glib::spawn_future_local(async move {

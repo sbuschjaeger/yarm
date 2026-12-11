@@ -9,5 +9,10 @@
   <metadata_license>MIT</metadata_license>
   <project_license>MIT</project_license>
   <description><p>A native Matrix client. Because apparently we needed another one. Browse rooms across accounts, send messages and attachments, and search locally available Matrix history.</p></description>
+  <releases>
+    <release version="0.1.1" date="2026-12-08">
+      <description><p>Rooms load three days of recent history and stay live when opened from notifications. Select several conversations to move them together. Hover over reactions to see who reacted, or click to join in.</p></description>
+    </release>
+  </releases>
   <provides><binary>matrix-native-dev</binary></provides>
 </component>

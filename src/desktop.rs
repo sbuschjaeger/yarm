@@ -294,39 +294,46 @@ pub(super) fn install(
     ));
     app.add_action(&stop);
     quit.set_action_name(Some("app.quit"));
-    let action = gio::SimpleAction::new(
-        "open-event",
-        Some(&<(String, String, String)>::static_variant_type()),
-    );
-    action.connect_activate(glib::clone!(
-        #[weak]
-        window,
-        #[strong]
-        status,
-        #[strong]
-        state,
-        move |_, arg| {
-            let Some((a, r, e)) = arg.and_then(|v| v.get::<(String, String, String)>()) else {
-                return;
-            };
-            window.present();
-            let room = state
-                .borrow()
-                .rooms
-                .get(&a)
-                .and_then(|rooms| rooms.iter().find(|room| room.room_id().as_str() == r))
-                .cloned();
-            if let Ok(id) = e.try_into() {
-                if let Some(room) = room {
-                    open(room, Some(Focus::Event(id)));
-                } else {
-                    state.borrow_mut().pending_route = Some((a, r, id));
-                    status.set_text("Waiting for the notification account and room");
+    for action_name in ["open-event", "open-room"] {
+        let action = gio::SimpleAction::new(
+            action_name,
+            Some(&<(String, String, String)>::static_variant_type()),
+        );
+        action.connect_activate(glib::clone!(
+            #[strong]
+            open,
+            #[weak]
+            window,
+            #[strong]
+            status,
+            #[strong]
+            state,
+            move |_, arg| {
+                let Some((a, r, e)) = arg.and_then(|v| v.get::<(String, String, String)>()) else {
+                    return;
+                };
+                window.unminimize();
+                window.present();
+                state.borrow_mut().pending_route = None;
+                let room = state
+                    .borrow()
+                    .rooms
+                    .get(&a)
+                    .and_then(|rooms| rooms.iter().find(|room| room.room_id().as_str() == r))
+                    .cloned();
+                if let Ok(id) = e.try_into() {
+                    let id = (action_name == "open-event").then_some(id);
+                    if let Some(room) = room {
+                        open(room, id.map(Focus::Event));
+                    } else {
+                        state.borrow_mut().pending_route = Some((a, r, id));
+                        status.set_text("Waiting for the notification account and room");
+                    }
                 }
             }
-        }
-    ));
-    app.add_action(&action);
+        ));
+        app.add_action(&action);
+    }
     let seen = RefCell::new(VecDeque::new());
     Rc::new(glib::clone!(
         #[weak]
@@ -356,7 +363,7 @@ pub(super) fn install(
                 note.set_body(body.as_deref());
             }
             note.set_default_action_and_target_value(
-                "app.open-event",
+                "app.open-room",
                 Some(&(a, r.to_string(), e.to_string()).to_variant()),
             );
             app.send_notification(Some(&id), &note);

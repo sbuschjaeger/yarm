@@ -251,12 +251,14 @@ pub async fn login(
                         }
                         Ok(())
                     })
+                    .request_refresh_token()
                     .initial_device_display_name(crate::APP_NAME)
                     .await?;
             } else {
                 client
                     .matrix_auth()
                     .login_username(user, &password)
+                    .request_refresh_token()
                     .initial_device_display_name(crate::APP_NAME)
                     .await?;
             }
@@ -362,6 +364,9 @@ pub async fn resume(mut updates: Sender<Update>) {
         let Ok(id) = Uuid::parse_str(&entry.file_name().to_string_lossy()) else {
             continue;
         };
+        if entry.path().join("archived").exists() {
+            continue;
+        }
         let mut updates = updates.clone();
         tokio::spawn(async move {
             match restore(id).await {
@@ -421,6 +426,7 @@ mod tests {
         )
         .await??;
         assert_eq!(account.name(), "@ssofixture:localhost");
+        account.client.matrix_auth().refresh_access_token().await?;
         account.remove().await
     }
     #[tokio::test(flavor = "multi_thread")]
@@ -445,8 +451,28 @@ mod tests {
         let device = first.client.device_id().unwrap().to_owned();
         first.set_flag("notifications-muted", true)?;
         first.set_flag("paused", true)?;
+        first.set_flag("archived", true)?;
+        let (updates, mut resumed) = futures_channel::mpsc::channel(8);
+        resume(updates).await;
+        while let Some(update) = futures_util::StreamExt::next(&mut resumed).await {
+            assert!(!matches!(update, Update::Account { account, .. } if account.id == Some(id)));
+        }
+        first.set_flag("archived", false)?;
         drop(first);
         let mut saved = load(id)?;
+        let SavedSession::Matrix(before) = &saved.session else {
+            panic!("Expected password session")
+        };
+        assert!(before.tokens.refresh_token.is_some());
+        let client = restore(id).await?;
+        client.matrix_auth().refresh_access_token().await?;
+        let rotated = load(id)?;
+        let SavedSession::Matrix(after) = &rotated.session else {
+            panic!("Expected password session")
+        };
+        assert!(after.tokens.access_token != before.tokens.access_token);
+        drop(client);
+        saved = rotated;
         let original = std::mem::replace(&mut saved.server, "http://127.0.0.1:1".to_owned());
         secret_store(id, &saved)?;
         let offline = tokio::time::timeout(Duration::from_secs(45), restore(id)).await??;

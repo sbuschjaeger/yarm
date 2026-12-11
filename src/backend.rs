@@ -21,6 +21,7 @@ pub enum Update {
         OwnedEventId,
         Option<String>,
     ),
+    Activity(String, Vec<(matrix_sdk::ruma::OwnedRoomId, u64)>),
     Rooms(String, Vec<Room>),
     Sliding(
         String,
@@ -78,9 +79,46 @@ pub async fn attach_notifications(client: Client, output: Sender<Update>) {
         .await;
 }
 
+fn activity_times(
+    rooms: &matrix_sdk::sync::RoomUpdates,
+) -> Vec<(matrix_sdk::ruma::OwnedRoomId, u64)> {
+    rooms
+        .joined
+        .iter()
+        .filter_map(|(id, update)| {
+            let latest = update.timeline.events.iter().rev().find(|e| {
+                matches!(
+                    e.raw()
+                        .get_field::<String>("type")
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                    Some("m.room.message" | "m.room.encrypted" | "m.sticker")
+                )
+            })?;
+            Some((id.clone(), u64::from(latest.timestamp()?.get())))
+        })
+        .collect()
+}
+
 pub async fn synchronize(client: Client, mut output: Sender<Update>) {
     client.send_queue().set_enabled(true).await;
     let account = client.user_id().unwrap().to_string();
+    let mut signatures = std::collections::BTreeMap::new();
+    let signature = |r: &Room| {
+        (
+            r.state(),
+            room_name(r),
+            r.num_unread_messages(),
+            r.num_unread_mentions(),
+            r.recency_stamp(),
+            r.latest_event_timestamp(),
+            r.num_unread_notifications(),
+            r.is_marked_unread(),
+            r.cached_user_defined_notification_mode(),
+            r.avatar_url(),
+        )
+    };
     if let Some(version) = client
         .available_sliding_sync_versions()
         .await
@@ -89,7 +127,6 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
     {
         client.set_sliding_sync_version(version);
         match matrix_sdk_ui::sync_service::SyncService::builder(client.clone())
-            .with_offline_mode()
             .build()
             .await
         {
@@ -111,31 +148,127 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
                     }
                 }
                 let _guard = Running(service.clone());
+                let mut updates = client.subscribe_to_all_room_updates();
                 let mut room_changes = client.room_info_notable_update_receiver();
                 let (_, entries) = client.rooms_stream();
                 futures_util::pin_mut!(entries);
                 let mut health = service.state();
+                // A server can answer /versions while rejecting authenticated sync.
+                // Back off failed syncs and restore the online indicator only after a sync.
+                let mut online = None;
+                let mut room_sync = service.room_list_service().state();
+                let mut retry = Duration::from_secs(3);
+                let mut started = tokio::time::Instant::now();
                 service.start().await;
+                let mut full = true;
+                let mut changed_ids =
+                    std::collections::BTreeSet::<matrix_sdk::ruma::OwnedRoomId>::new();
                 loop {
-                    if output
-                        .send(Update::Rooms(account.clone(), client.joined_rooms()))
-                        .await
-                        .is_err()
+                    let changed = if full {
+                        let next = client
+                            .rooms()
+                            .into_iter()
+                            .filter(|r| {
+                                matches!(
+                                    r.state(),
+                                    matrix_sdk::RoomState::Joined | matrix_sdk::RoomState::Invited
+                                )
+                            })
+                            .map(|r| (r.room_id().to_owned(), signature(&r)))
+                            .collect();
+                        let changed = signatures != next;
+                        signatures = next;
+                        changed
+                    } else {
+                        let mut changed = false;
+                        for id in &changed_ids {
+                            if let Some(r) = client.get_room(id)
+                                && matches!(
+                                    r.state(),
+                                    matrix_sdk::RoomState::Joined | matrix_sdk::RoomState::Invited
+                                )
+                            {
+                                let next = signature(&r);
+                                if signatures.get(id) != Some(&next) {
+                                    signatures.insert(id.clone(), next);
+                                    changed = true;
+                                }
+                            } else {
+                                changed |= signatures.remove(id).is_some();
+                            }
+                        }
+                        changed
+                    };
+                    if changed
+                        && output
+                            .send(Update::Rooms(account.clone(), client.joined_rooms()))
+                            .await
+                            .is_err()
                     {
                         return;
                     }
+                    full = false;
+                    changed_ids.clear();
                     tokio::select! {
-                        change=room_changes.recv()=>{if matches!(change,Err(tokio::sync::broadcast::error::RecvError::Closed)){return;}},
-                        value=entries.next()=>{if value.is_none(){return;}},
-                        state=health.next()=>{match state{
-                            Some(matrix_sdk_ui::sync_service::State::Offline)=>{let _=output.send(Update::Connectivity(account.clone(),false)).await;},
-                            Some(matrix_sdk_ui::sync_service::State::Running)=>{let _=output.send(Update::Connectivity(account.clone(),true)).await;},
-                            Some(matrix_sdk_ui::sync_service::State::Error(e))=>{let _=output.send(Update::Connectivity(account.clone(),false)).await;let _=output.send(Update::Status(format!("{account}: {e}"))).await;tokio::time::sleep(Duration::from_secs(3)).await;service.start().await;},
-                            None=>return,_=>{}
-                        }}
+                        update=updates.recv()=>match update {
+                            Ok(batch)=>{
+                                let times=activity_times(&batch);
+                                if !times.is_empty() && output.send(Update::Activity(account.clone(),times)).await.is_err(){return;}
+                                changed_ids.extend(batch.iter_all_room_ids().cloned());
+                            },
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>full=true,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed)=>return,
+                        },
+                        change=room_changes.recv()=>match change {
+                            Ok(change)=>{ changed_ids.insert(change.room_id); },
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>full=true,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed)=>return,
+                        },
+                        value=entries.next()=>{if value.is_none(){return;} full=true;},
+                        state = room_sync.next() => {
+                            use matrix_sdk_ui::room_list_service::State;
+                            let Some(state) = state else { return };
+                            if matches!(state, State::SettingUp | State::Running)
+                                && matches!(health.get(), matrix_sdk_ui::sync_service::State::Running)
+                                && online.replace(true) != Some(true) {
+                                let _ = output.send(Update::Connectivity(account.clone(), true)).await;
+                            }
+                            continue;
+                        }
+                        state = health.next() => {
+                            use matrix_sdk_ui::sync_service::State;
+                            match state {
+                                Some(State::Error(error)) => {
+                                    if online.replace(false) != Some(false) {
+                                        let _ = output.send(Update::Connectivity(account.clone(), false)).await;
+                                        let _ = output.send(Update::Status(format!("{account}: {error}"))).await;
+                                    }
+                                    if started.elapsed() >= Duration::from_secs(60) {
+                                        retry = Duration::from_secs(3);
+                                    }
+                                    tokio::time::sleep(retry).await;
+                                    retry = (retry * 2).min(Duration::from_secs(60));
+                                    started = tokio::time::Instant::now();
+                                    service.start().await;
+                                }
+                                None => return,
+                                _ => {}
+                            }
+                            continue;
+                        }
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
-                    while room_changes.try_recv().is_ok() {}
+                    loop {
+                        match room_changes.try_recv() {
+                            Ok(change) => {
+                                changed_ids.insert(change.room_id);
+                            }
+                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                                full = true
+                            }
+                            Err(_) => break,
+                        }
+                    }
                 }
             }
             Err(e) => {
@@ -147,32 +280,30 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
             }
         }
     }
-    let mut settings = SyncSettings::default();
-    let mut signatures = std::collections::BTreeMap::new();
+    let batches = client.sync_stream(SyncSettings::default()).await;
+    futures_util::pin_mut!(batches);
     let mut initialized = false;
     let mut online = None;
-    loop {
-        match client.sync_once(settings.clone()).await {
+    while let Some(batch) = batches.next().await {
+        match batch {
             Ok(batch) => {
                 if online.replace(true) != Some(true) {
                     let _ = output
                         .send(Update::Connectivity(account.clone(), true))
                         .await;
                 }
-                settings = settings.token(batch.next_batch);
                 let full = !initialized || !batch.account_data.is_empty();
+                let activity = activity_times(&batch.rooms);
                 let mut changed = !initialized;
-                let signature = |r: &Room| {
-                    (
-                        r.state(),
-                        room_name(r),
-                        r.num_unread_messages(),
-                        r.num_unread_mentions(),
-                        r.recency_stamp(),
-                        r.is_marked_unread(),
-                        r.cached_user_defined_notification_mode(),
-                    )
-                };
+                if !activity.is_empty()
+                    && output
+                        .send(Update::Activity(account.clone(), activity))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+
                 let mut compare = |r: Room| {
                     let value = signature(&r);
                     if signatures.get(r.room_id()) != Some(&value) {
@@ -289,33 +420,61 @@ pub async fn watch(room: Room, generation: u64, target: Option<Focus>, mut outpu
             return;
         }
     };
-    let needs_history = live
-        && !timeline.items().await.iter().any(|i| {
-            i.as_event().is_some_and(|e| {
-                e.content().as_message().is_some() || e.content().is_unable_to_decrypt()
-            })
-        });
-    watch_timeline(timeline, generation, thread || needs_history, output).await;
+    let history = if live {
+        History::Recent
+    } else if thread {
+        History::Page
+    } else {
+        History::None
+    };
+    watch_timeline(timeline, generation, history, output).await;
 }
 
+pub enum History {
+    None,
+    Page,
+    Recent,
+}
 pub async fn watch_timeline(
     timeline: Arc<Timeline>,
     generation: u64,
-    fetch_history: bool,
+    history: History,
     mut output: Sender<Update>,
 ) {
     let (mut items, stream) = timeline.subscribe().await;
     futures_util::pin_mut!(stream);
     let mut fetched = std::collections::HashSet::new();
     let mut fetches = tokio::task::JoinSet::new();
-    if fetch_history {
+    if !matches!(history, History::None) {
         let t = timeline.clone();
         let mut out = output.clone();
         fetches.spawn(async move {
-            if let Err(e) = t.paginate_backwards(40).await {
-                let _ = out
-                    .send(Update::TimelineError(generation, e.to_string()))
-                    .await;
+            let cutoff = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .saturating_sub(Duration::from_secs(3 * 86400))
+                .as_millis();
+            loop {
+                let items = t.items().await;
+                if matches!(history, History::Recent)
+                    && items.iter().filter_map(|i| i.as_event()).any(|e| {
+                        (e.content().as_message().is_some() || e.content().is_unable_to_decrypt())
+                            && u128::from(u64::from(e.timestamp().get())) <= cutoff
+                    })
+                {
+                    break;
+                }
+                drop(items);
+                match t.paginate_backwards(100).await {
+                    Ok(false) if matches!(history, History::Recent) => {}
+                    Ok(_) => break,
+                    Err(e) => {
+                        let _ = out
+                            .send(Update::TimelineError(generation, e.to_string()))
+                            .await;
+                        break;
+                    }
+                }
             }
         });
     }

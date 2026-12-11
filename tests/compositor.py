@@ -48,6 +48,18 @@ try:
         for key, down in [(0xffe9, True), (0xff1b, True), (0xff1b, False), (0xffe9, False)]:
             send("NotifyKeyboardKeysym", "(ub)", (key, down))
         sys.exit(0)
+    if sys.argv[1:2] == ["click"]:
+        modifier, x, y = sys.argv[2:]
+        key = {"ctrl": 0xffe3, "shift": 0xffe1}.get(modifier)
+        move(-10000, -10000)
+        move(int(x), int(y))
+        if key:
+            send("NotifyKeyboardKeysym", "(ub)", (key, True))
+        for down in (True, False):
+            send("NotifyPointerButton", "(ib)", (272, down))
+        if key:
+            send("NotifyKeyboardKeysym", "(ub)", (key, False))
+        sys.exit(0)
     ax, ay, bx, by = map(int, sys.argv[1:])
     move(-10000, -10000)
     move(ax, ay)

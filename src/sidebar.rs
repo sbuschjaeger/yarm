@@ -859,6 +859,7 @@ pub(super) fn install(
                         badge.set_visible(true);
                     }
                     line.set_tooltip_text(Some(&caption));
+                    edit.set_popover(None::<&gtk::Popover>);
                     edit.set_visible(false);
                 }
                 Some(Row::Header(group)) => {
@@ -936,6 +937,7 @@ pub(super) fn install(
             }
         }
     ));
+    let loading_layout = Rc::new(std::cell::Cell::new(false));
     side.set_sensitive(false);
     glib::spawn_future_local(glib::clone!(
         #[strong]
@@ -948,13 +950,17 @@ pub(super) fn install(
         layout,
         #[strong]
         refresh,
+        #[strong]
+        loading_layout,
         async move {
             if let Ok(value) = ready.await {
                 let mode = value.sort;
                 let unread_only = value.unread_only;
                 *layout.borrow_mut() = value;
+                loading_layout.set(true);
                 sort.set_selected(mode);
                 unread.set_active(unread_only);
+                loading_layout.set(false);
                 refresh();
             }
             side.set_sensitive(true);
@@ -965,7 +971,12 @@ pub(super) fn install(
         layout,
         #[strong]
         save,
+        #[strong]
+        loading_layout,
         move |w| {
+            if loading_layout.get() {
+                return;
+            }
             layout.borrow_mut().sort = w.selected();
             save();
         }
@@ -981,6 +992,9 @@ pub(super) fn install(
         #[strong]
         save,
         move |w| {
+            if loading_layout.get() {
+                return;
+            }
             layout.borrow_mut().unread_only = w.is_active();
             save();
         }
@@ -1019,6 +1033,11 @@ pub(super) fn install(
     let add = gtk::Button::with_label("Create group");
     add.set_widget_name("group-create");
     tools.append(&add);
+    name.connect_activate(glib::clone!(
+        #[weak]
+        add,
+        move |_| add.emit_clicked()
+    ));
     add.connect_clicked(glib::clone!(
         #[strong]
         layout,
@@ -1033,6 +1052,7 @@ pub(super) fn install(
                     name: value,
                     collapsed: false,
                 });
+                name.set_text("");
                 save();
             }
         }
@@ -1323,9 +1343,13 @@ pub(super) fn install(
                 sort,
                 #[strong]
                 dragging,
+                #[weak]
+                widget,
                 #[upgrade_or]
                 false,
                 move |_, _, _, y| {
+                    widget.remove_css_class("drop-before");
+                    widget.remove_css_class("drop-after");
                     let Some(src) = dragging.borrow_mut().take() else {
                         return false;
                     };

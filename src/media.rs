@@ -184,6 +184,10 @@ fn confirm(
                     status.set_text(&e.to_string());
                     break;
                 }
+                Err(e) if e.is_cancelled() => {
+                    status.set_text("Upload cancelled");
+                    break;
+                }
                 Err(e) => {
                     status.set_text(&e.to_string());
                     break;

@@ -63,7 +63,7 @@
   border-bottom: 1px solid alpha(@window_fg_color, 0.09);
 }
 .message-bubble {
-  padding: 7px 11px;
+  padding: 8px 12px;
   border-radius: 13px;
   background-color: alpha(@window_fg_color, 0.055);
   border: 1px solid alpha(@window_fg_color, 0.09);
@@ -72,7 +72,18 @@
   background-color: alpha(@accent_bg_color, 0.105);
   border-color: alpha(@accent_bg_color, 0.20);
 }
-
+.message-meta {
+  margin-bottom: 2px;
+}
+.sender-name {
+  font-weight: 700;
+  font-size: 1.03em;
+}
+.message-time {
+  font-size: 0.80em;
+  opacity: 0.58;
+  font-feature-settings: "tnum";
+}
 #composer, #composer text { color: @window_fg_color; caret-color: @window_fg_color; }
 
 .sidebar-line { padding: 4px 0; }
@@ -84,14 +95,18 @@
   border-radius: 0;
   padding: 0;
 }
-.message-line { margin-top: 1px; margin-bottom: 3px; }
-.message-line.new-sender { margin-top: 8px; }
+.message-line { margin-top: 2px; margin-bottom: 2px; }
+.message-line.new-sender { margin-top: 9px; }
 .compact .message-line { margin: 0; }
-.compact .message-line.new-sender { margin-top: 2px; }
-.compact .message-line button { min-width: 20px; min-height: 20px; padding: 1px; }
+.compact .message-line.new-sender { margin-top: 4px; }
+.compact .message-line button:not(.reaction-chip):not(.reply-quote):not(.thread-link):not(.image-preview):not(.message-more) {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 1px;
+}
 .compact .sidebar-line { padding: 0; }
 .compact .room-toolbar { padding: 0 6px; }
-.compact .message-bubble { padding: 2px 6px; }
+.compact .message-bubble { padding: 4px 8px; }
 .compact.classic-messages .message-bubble { padding: 0; }
 .attachment-card, .upload-card {
   background-color: alpha(@accent_bg_color, 0.075);
@@ -125,12 +140,25 @@
 .message-line.joined-above { margin-top: 0; }
 .message-line.joined-below { margin-bottom: 0; }
 .joined-above .message-bubble {
-  border-top-width: 0; border-top-left-radius: 0; border-top-right-radius: 0; padding-top: 0;
+  border-top-width: 0;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+  padding-top: 3px;
 }
 .joined-below .message-bubble {
-  border-bottom-width: 0; border-bottom-left-radius: 0; border-bottom-right-radius: 0; padding-bottom: 0;
+  border-bottom-width: 0;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  padding-bottom: 3px;
 }
-.joined-above button.flat, .joined-below button.flat { min-height: 16px; padding-top: 0; padding-bottom: 0; }
+.compact .joined-above .message-bubble { padding-top: 2px; }
+.compact .joined-below .message-bubble { padding-bottom: 2px; }
+.joined-above button.flat:not(.reply-quote):not(.thread-link):not(.image-preview):not(.message-more),
+.joined-below button.flat:not(.reply-quote):not(.thread-link):not(.image-preview):not(.message-more) {
+  min-height: 16px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
 
 #timeline row:hover, #thread-messages row:hover,
 #timeline row:selected, #thread-messages row:selected {
@@ -138,7 +166,22 @@
   color: @window_fg_color;
 }
 
-.classic-messages .message-line.new-sender { border-top: 1px solid alpha(@window_fg_color, 0.16); padding-top: 4px; }
+.classic-messages .message-line.new-sender {
+  border-top: 1px solid alpha(@window_fg_color, 0.12);
+  padding-top: 8px;
+  margin-top: 8px;
+}
+.classic-messages .message-line.joined-above { padding-top: 4px; }
+.classic-messages .joined-above .message-bubble { padding-top: 0; }
+.classic-messages .joined-below .message-bubble { padding-bottom: 0; }
+.compact.classic-messages .message-line.new-sender { padding-top: 4px; margin-top: 4px; }
+.compact.classic-messages .message-line.joined-above { padding-top: 2px; }
+.compact.classic-messages .joined-above .message-bubble { padding-top: 0; }
+
+window:not(.classic-messages) .message-line:not(.joined-above) .message-tools { margin-top: 8px; }
+window:not(.classic-messages) .message-line.joined-above .message-tools { margin-top: 3px; }
+window.compact:not(.classic-messages) .message-line:not(.joined-above) .message-tools { margin-top: 4px; }
+window.compact:not(.classic-messages) .message-line.joined-above .message-tools { margin-top: 2px; }
 
 #timeline.reply-destination row:selected { box-shadow: inset 3px 0 @accent_bg_color; background-color: alpha(@accent_bg_color, 0.13); }
 
@@ -146,12 +189,149 @@
   background: linear-gradient(to right, transparent 3px, alpha(currentColor, 0.18) 3px, alpha(currentColor, 0.18) 4px, transparent 4px);
 }
 #room-list-divider:hover { background-color: alpha(@accent_bg_color, 0.18); }
-.read-by > button { padding: 1px 5px; min-height: 16px; min-width: 16px; }
+.read-by > button,
+button.message-more {
+  padding: 2px 5px;
+  min-height: 20px;
+  min-width: 24px;
+  opacity: 0.62;
+}
+.read-by > button:hover,
+.read-by > button:checked,
+button.message-more:hover {
+  opacity: 1.0;
+}
 .read-by image { -gtk-icon-size: 13px; }
+.compact .read-by > button,
+.compact button.message-more {
+  padding: 1px 4px;
+  min-height: 18px;
+  min-width: 20px;
+}
+/* Merged rows: keep the buttons no taller than one line of text. */
+.joined-above .read-by > button,
+.joined-above button.message-more {
+  min-height: 18px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+/* Per-message controls appear with the pointer, keyboard focus or selection. */
+#timeline row .read-by, #timeline row .message-tools,
+#thread-messages row .read-by, #thread-messages row .message-tools {
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+#timeline row:hover .read-by, #timeline row:hover .message-tools,
+#timeline row:focus-within .read-by, #timeline row:focus-within .message-tools,
+#timeline row:selected .read-by, #timeline row:selected .message-tools,
+#thread-messages row:hover .read-by, #thread-messages row:hover .message-tools,
+#thread-messages row:focus-within .read-by, #thread-messages row:focus-within .message-tools,
+#thread-messages row:selected .read-by, #thread-messages row:selected .message-tools {
+  opacity: 1;
+}
 
 #room-list .active-room {
   background-color: alpha(@accent_bg_color, 0.18);
   box-shadow: inset 3px 0 @accent_bg_color;
   border-radius: 6px;
 }
-.reaction-chip { padding: 2px 8px; min-height: 20px; border-radius: 12px; }
+
+button.reply-quote {
+  padding: 2px 8px;
+  margin-top: 2px;
+  margin-bottom: 3px;
+  min-height: 0;
+  min-width: 0;
+  border-radius: 0 6px 6px 0;
+  border-left: 2px solid alpha(@accent_color, 0.72);
+  background-color: alpha(@window_fg_color, 0.05);
+  color: alpha(@window_fg_color, 0.76);
+  font-size: 0.85em;
+  font-weight: normal;
+}
+button.reply-quote:hover {
+  background-color: alpha(@window_fg_color, 0.10);
+  color: @window_fg_color;
+}
+.compact button.reply-quote {
+  padding: 1px 6px;
+  margin-top: 1px;
+  margin-bottom: 2px;
+}
+
+button.image-preview {
+  padding: 2px;
+  margin-top: 4px;
+  border-radius: 8px;
+}
+
+.reactions-bar {
+  margin-top: 4px;
+  margin-bottom: 1px;
+}
+.reactions-bar flowboxchild {
+  padding: 0;
+  margin: 0;
+}
+button.reaction-chip {
+  padding: 2px 8px;
+  min-height: 22px;
+  min-width: 0;
+  border-radius: 100px;
+  font-size: 0.86em;
+  font-weight: 500;
+  background-color: alpha(@window_fg_color, 0.075);
+  border: 1px solid alpha(@window_fg_color, 0.14);
+}
+button.reaction-chip:hover {
+  background-color: alpha(@window_fg_color, 0.14);
+}
+button.reaction-chip.accent {
+  background-color: alpha(@accent_bg_color, 0.22);
+  border-color: alpha(@accent_bg_color, 0.48);
+  color: @accent_color;
+}
+.compact .reactions-bar {
+  margin-top: 2px;
+  margin-bottom: 0;
+}
+.compact button.reaction-chip {
+  padding: 1px 7px;
+  min-height: 20px;
+  font-size: 0.84em;
+}
+
+button.thread-link {
+  padding: 2px 7px;
+  min-height: 22px;
+  min-width: 0;
+  margin-top: 3px;
+  font-size: 0.86em;
+  font-weight: 600;
+  border-radius: 6px;
+}
+.compact button.thread-link {
+  padding: 1px 6px;
+  min-height: 18px;
+  margin-top: 2px;
+}
+
+.mention-bar {
+  margin: 0 12px;
+}
+button.mention-choice {
+  padding: 3px 10px;
+  min-height: 24px;
+  border-radius: 100px;
+  font-size: 0.90em;
+  background-color: alpha(@window_fg_color, 0.08);
+  border: 1px solid alpha(@window_fg_color, 0.14);
+}
+button.mention-choice:hover {
+  background-color: alpha(@window_fg_color, 0.15);
+}
+button.mention-choice.mention-selected {
+  background-color: alpha(@accent_bg_color, 0.24);
+  border-color: alpha(@accent_bg_color, 0.62);
+  color: @accent_color;
+}

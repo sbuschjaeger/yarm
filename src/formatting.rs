@@ -87,7 +87,7 @@ fn table(node: NodeRef, out: &mut String) {
                 plain_text(cell.clone(), &mut text);
                 let mut markup = String::new();
                 for c in cell.children() {
-                    append(c, &mut markup, true);
+                    append(c, &mut markup, true, false);
                 }
                 cells.push((text.chars().count(), markup, el.name.local.as_ref() == "th"));
             }
@@ -212,7 +212,7 @@ fn readable_code_color(color: gtk::gdk::RGBA, dark: bool) -> [u8; 3] {
     let bg = linear(if dark { 0.32 } else { 0.76 });
     let target = if dark { 1.0 } else { 0.0 };
     let mut rgb = [color.red(), color.green(), color.blue()];
-    loop {
+    for _ in 0..48 {
         let [r, g, b] = rgb.map(linear);
         let fg = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         if (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.55 {
@@ -222,12 +222,38 @@ fn readable_code_color(color: gtk::gdk::RGBA, dark: bool) -> [u8; 3] {
     }
     rgb.map(|c| (c * 255.).round() as u8)
 }
-fn append(node: NodeRef, output: &mut String, detect_links: bool) {
+fn ensure_newline(output: &mut String) {
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
+}
+fn append(node: NodeRef, output: &mut String, detect_links: bool, in_pre: bool) {
     if let Some(text) = node.as_text() {
-        if detect_links {
-            output.push_str(&plain(&text.borrow()));
+        let borrowed = text.borrow();
+        let raw: &str = &borrowed;
+        let owned;
+        let slice = if in_pre {
+            raw
         } else {
-            output.push_str(&glib::markup_escape_text(&text.borrow()));
+            let clean = if raw.contains('\r') {
+                owned = raw.replace('\r', "");
+                owned.as_str()
+            } else {
+                raw
+            };
+            if output.is_empty() || output.ends_with('\n') || output.ends_with("▏ ") {
+                if clean.chars().all(char::is_whitespace) {
+                    return;
+                }
+                clean.strip_prefix('\n').unwrap_or(clean)
+            } else {
+                clean
+            }
+        };
+        if detect_links {
+            output.push_str(&plain(slice));
+        } else {
+            output.push_str(&glib::markup_escape_text(slice));
         }
         return;
     }
@@ -254,9 +280,10 @@ fn append(node: NodeRef, output: &mut String, detect_links: bool) {
         };
         output.push_str(&format!("<span size=\"{size}\" weight=\"bold\">"));
         for c in node.children() {
-            append(c, output, detect_links);
+            append(c, output, detect_links, in_pre);
         }
-        output.push_str("</span>\n");
+        output.push_str("</span>");
+        ensure_newline(output);
         return;
     }
     if tag == "blockquote" {
@@ -280,9 +307,9 @@ fn append(node: NodeRef, output: &mut String, detect_links: bool) {
                     output.push_str("• ");
                 }
                 for c in child.children() {
-                    append(c, output, detect_links);
+                    append(c, output, detect_links, in_pre);
                 }
-                output.push('\n');
+                ensure_newline(output);
             }
         }
         return;
@@ -304,6 +331,7 @@ fn append(node: NodeRef, output: &mut String, detect_links: bool) {
         "i" | "em" => "i",
         "s" | "del" => "s",
         "u" => "u",
+        "code" if in_pre => "",
         "code" | "pre" => "tt",
         "br" => {
             output.push('\n');
@@ -324,6 +352,7 @@ fn append(node: NodeRef, output: &mut String, detect_links: bool) {
             child,
             output,
             detect_links && !matches!(tag, "a" | "code" | "pre"),
+            in_pre || tag == "pre",
         );
     }
     if !markup.is_empty() {
@@ -335,7 +364,7 @@ fn append(node: NodeRef, output: &mut String, detect_links: bool) {
         output.push_str("</a>");
     }
     if matches!(tag, "p" | "div" | "li" | "blockquote" | "pre") {
-        output.push('\n');
+        ensure_newline(output);
     }
 }
 pub fn markup(html: &str) -> String {
@@ -343,7 +372,7 @@ pub fn markup(html: &str) -> String {
     tree.sanitize();
     let mut result = String::new();
     for node in tree.children() {
-        append(node, &mut result, true);
+        append(node, &mut result, true, false);
     }
     result.trim_end().into()
 }
@@ -396,5 +425,31 @@ mod tests {
             "<b>x &amp; y</b><img src='file:///etc/passwd'><a href='javascript:bad'>link</a>",
         );
         assert_eq!(markup, "<b>x &amp; y</b>link");
+    }
+
+    #[test]
+    fn avoids_spurious_double_newlines_in_html() {
+        assert_eq!(
+            super::markup("<p>First</p>\n<p>Second</p>\n"),
+            "First\nSecond"
+        );
+        assert_eq!(super::markup("<p>First<br />\nSecond</p>"), "First\nSecond");
+        assert_eq!(
+            super::markup("<p>First<br /><br />Second</p>"),
+            "First\n\nSecond"
+        );
+        assert_eq!(
+            super::markup("<ul>\n<li><p>One</p></li>\n<li><p>Two</p></li>\n</ul>"),
+            "• One\n• Two"
+        );
+        assert_eq!(
+            super::markup("<blockquote>\n<p>Quoted</p>\n</blockquote>\n<p>Reply</p>"),
+            "▏ Quoted\nReply"
+        );
+        assert_eq!(super::markup("<mx-reply><p>Old</p></mx-reply>\nNew"), "New");
+        assert_eq!(
+            super::markup("<pre><code>a\n\nb</code></pre>"),
+            "<tt>a\n\nb</tt>"
+        );
     }
 }

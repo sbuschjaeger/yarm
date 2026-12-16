@@ -117,7 +117,11 @@ pub(super) fn present(
                     };
                     count.set(n);
                     apply.set_sensitive(n > 0);
-                    apply.set_label(&format!("Move ({n})"));
+                    apply.set_label(&if n == 0 {
+                        "Move".to_owned()
+                    } else {
+                        format!("Move ({n})")
+                    });
                 }
             ));
             item.set_child(Some(&check));

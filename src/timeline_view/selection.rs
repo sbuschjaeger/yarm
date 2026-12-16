@@ -245,7 +245,7 @@ impl Selection {
             glib::Propagation::Proceed,
             move |_, key, _, state| {
                 if state.contains(gdk::ModifierType::CONTROL_MASK)
-                    && key == gdk::Key::c
+                    && matches!(key, gdk::Key::c | gdk::Key::C)
                     && let Some(text) = s.text(&model)
                 {
                     list.clipboard().set_text(&text);

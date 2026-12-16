@@ -112,9 +112,9 @@ pub fn configure(
             if suggestions.is_visible() {
                 let index = suggestions.selected();
                 match key {
-                    gdk::Key::Down => {
-                        suggestions.set_selected((index + 1).min(choices.borrow().len() as u32 - 1))
-                    }
+                    gdk::Key::Down => suggestions.set_selected(
+                        (index + 1).min((choices.borrow().len() as u32).saturating_sub(1)),
+                    ),
                     gdk::Key::Up => suggestions.set_selected(index.saturating_sub(1)),
                     gdk::Key::Escape => suggestions.set_visible(false),
                     gdk::Key::Return | gdk::Key::Tab => {

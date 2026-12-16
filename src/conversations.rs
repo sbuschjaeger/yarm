@@ -168,19 +168,13 @@ impl Controls {
             "leave" => "Leave room",
             _ => "Room invitations",
         };
-        let dialog = gtk::Window::builder()
-            .transient_for(&window)
-            .modal(true)
-            .title(title)
-            .default_width(420)
-            .build();
         let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
         body.set_margin_start(18);
         body.set_margin_end(18);
         body.set_margin_top(18);
         body.set_margin_bottom(18);
         let picker = matches!(kind, "join" | "dm" | "invite");
-        let close: Rc<dyn Fn()> = if picker {
+        let (dialog, close): (Option<gtk::Window>, Rc<dyn Fn()>) = if picker {
             let Some(overlay) = self.overlay.upgrade() else {
                 return;
             };
@@ -244,14 +238,21 @@ impl Controls {
                 }
             ));
             backdrop.add_controller(keys);
-            close
+            (None, close)
         } else {
-            dialog.set_child(Some(&body));
-            Rc::new(glib::clone!(
+            let dialog = gtk::Window::builder()
+                .transient_for(&window)
+                .modal(true)
+                .title(title)
+                .default_width(420)
+                .child(&body)
+                .build();
+            let close: Rc<dyn Fn()> = Rc::new(glib::clone!(
                 #[weak]
                 dialog,
                 move || dialog.close()
-            ))
+            ));
+            (Some(dialog), close)
         };
         let owners: Vec<_> = clients
             .iter()
@@ -408,15 +409,15 @@ impl Controls {
             });
             buttons.append(&go);
             if op != "decline" {
-                if picker {
+                if let Some(dialog) = &dialog {
+                    dialog.set_default_widget(Some(&go));
+                    entry.set_activates_default(true);
+                } else {
                     entry.connect_activate(glib::clone!(
                         #[weak]
                         go,
                         move |_| go.emit_clicked()
                     ));
-                } else {
-                    dialog.set_default_widget(Some(&go));
-                    entry.set_activates_default(true);
                 }
             }
             let controls = self.clone();
@@ -536,10 +537,10 @@ impl Controls {
             refresh(&accounts);
             accounts.connect_selected_notify(refresh);
         }
-        if picker {
-            entry.grab_focus();
-        } else {
+        if let Some(dialog) = dialog {
             dialog.present();
+        } else {
+            entry.grab_focus();
         }
     }
 }

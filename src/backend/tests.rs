@@ -6,6 +6,34 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
+#[test]
+fn recent_history_loads_quiet_rooms_with_old_latest_message() {
+    let cutoff = 1_700_000_000_000u64;
+    let older = cutoff - 7 * 86_400_000;
+    let newer = cutoff + 60_000;
+    // A quiet room with only 1 cached message older than 3 days must still paginate backwards.
+    assert!(needs_recent_history(1, Some(older), cutoff, 0));
+    assert!(needs_recent_history(10, Some(older), cutoff, 1));
+    // Once enough messages are loaded AND 3 days are covered, stop.
+    assert!(!needs_recent_history(
+        MIN_INITIAL_MESSAGES,
+        Some(older),
+        cutoff,
+        1
+    ));
+    // An active room with many messages inside the last 3 days continues until 3 days are covered.
+    assert!(needs_recent_history(50, Some(newer), cutoff, 1));
+    // An empty cache needs history.
+    assert!(needs_recent_history(0, None, cutoff, 0));
+    // Respect the initial page cap to avoid unbounded startup fetches.
+    assert!(!needs_recent_history(
+        1,
+        Some(newer),
+        cutoff,
+        MAX_INITIAL_HISTORY_PAGES
+    ));
+}
+
 struct Secondary(Option<Child>);
 impl Secondary {
     async fn start(&mut self, server: &str) -> Result<(), Failure> {

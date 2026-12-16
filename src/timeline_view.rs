@@ -6,7 +6,13 @@ use matrix_sdk::{
     ruma::events::room::{MediaSource, message::MessageType},
 };
 use matrix_sdk_ui::timeline::TimelineItem;
-use std::{io::Cursor, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    io::Cursor,
+    rc::Rc,
+    sync::Arc,
+};
 use tokio::{runtime::Runtime, sync::Semaphore};
 
 mod selection;
@@ -21,12 +27,116 @@ struct Row {
 }
 impl Row {
     fn render(&self, label: &gtk::Label) {
-        label.set_markup(&actions::render(
-            self.room.room_id(),
+        label.set_markup(&actions::render_body(
             self.item.as_event().unwrap(),
             self.continuation,
         ));
     }
+}
+
+#[derive(Clone)]
+struct RowWidgets {
+    outer: gtk::Box,
+    divider: gtk::Box,
+    day: gtk::Label,
+    line: gtk::Box,
+    avatar: adw::Avatar,
+    bubble: gtk::Box,
+    card: gtk::Box,
+    file_icon: gtk::Image,
+    meta: gtk::Box,
+    sender: gtk::Label,
+    time: gtk::Label,
+    reply_quote: gtk::Button,
+    reply_label: gtk::Label,
+    label: gtk::Label,
+    save: gtk::Button,
+    receipts: gtk::MenuButton,
+    picture: gtk::Picture,
+    reactions: gtk::FlowBox,
+    chips: Rc<RefCell<Vec<Chip>>>,
+    replies: gtk::Button,
+    tools: gtk::Box,
+}
+/// A reaction button kept with its row and reconfigured on bind. The click handler
+/// reads the bound event at click time, so recycled rows never rebuild widgets.
+struct Chip {
+    button: gtk::Button,
+    emoji: Rc<RefCell<String>>,
+}
+impl Chip {
+    fn new(item: &gtk::ListItem, runtime: &Arc<Runtime>) -> Self {
+        let button = gtk::Button::new();
+        button.add_css_class("reaction-chip");
+        let emoji = Rc::new(RefCell::new(String::new()));
+        button.connect_clicked(glib::clone!(
+            #[weak]
+            item,
+            #[strong]
+            emoji,
+            #[strong]
+            runtime,
+            move |button| {
+                let Some(object) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
+                    return;
+                };
+                let row = object.borrow::<Row>();
+                let (Some(timeline), Some(event)) = (row.timeline.upgrade(), row.item.as_event())
+                else {
+                    return;
+                };
+                let id = event.identifier();
+                let emoji = emoji.borrow().clone();
+                let job = runtime.spawn(async move { timeline.toggle_reaction(&id, &emoji).await });
+                let toast = button
+                    .ancestor(adw::ToastOverlay::static_type())
+                    .and_downcast::<adw::ToastOverlay>();
+                glib::spawn_future_local(async move {
+                    if let Ok(Err(error)) = job.await
+                        && let Some(toast) = toast
+                    {
+                        toast.add_toast(adw::Toast::new(&error.to_string()));
+                    }
+                });
+            }
+        ));
+        Self { button, emoji }
+    }
+    fn show(&self, shown: bool) {
+        // Hidden chips stay pooled; drop the name so lookups only find live reactions.
+        self.button
+            .set_widget_name(if shown { "reaction-chip" } else { "" });
+        if let Some(parent) = self.button.parent() {
+            parent.set_visible(shown);
+        }
+    }
+}
+static SPEAKER_CLASSES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+    (0..crate::appearance::SPEAKERS.len())
+        .map(|index| format!("speaker-{index}"))
+        .collect()
+});
+/// Messages from one sender further apart than this start a new group.
+const GROUP_GAP_MS: u64 = 10 * 60 * 1000;
+/// Languages that write the day of the month as an ordinal ("11. Dezember").
+fn ordinal_day(language: &str) -> bool {
+    matches!(
+        language.split(['_', '.', '@']).next(),
+        Some("de" | "da" | "nb" | "nn" | "no" | "fi" | "cs" | "sk" | "sl" | "hr" | "sr" | "bs")
+    )
+}
+fn day_format() -> &'static str {
+    static FORMAT: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(|| {
+        if glib::language_names_with_category("LC_TIME")
+            .first()
+            .is_some_and(|language| ordinal_day(language))
+        {
+            "%A, %-e. %B %Y"
+        } else {
+            "%A, %-e %B %Y"
+        }
+    });
+    *FORMAT
 }
 #[cfg(test)]
 pub(super) fn has_body(object: &glib::BoxedAnyObject, body: &str) -> bool {
@@ -121,8 +231,13 @@ fn receipt_button(item: &gtk::ListItem, model: &gio::ListStore) -> gtk::MenuButt
                         return;
                     };
                     let thread = event.content().thread_root();
+                    // Everyone but the sender has read it: later rows cannot add readers.
+                    let possible = current.room.joined_members_count().saturating_sub(1);
                     let mut readers = std::collections::BTreeSet::new();
                     for index in item.position()..model.n_items() {
+                        if possible > 0 && readers.len() as u64 >= possible {
+                            break;
+                        }
                         let Some(obj) = model.item(index).and_downcast::<glib::BoxedAnyObject>()
                         else {
                             continue;
@@ -171,21 +286,26 @@ pub fn new(
 ) -> (gtk::ListView, gio::ListStore) {
     let model = gio::ListStore::new::<glib::BoxedAnyObject>();
     let range = selection::Selection::default();
+    let rows = Rc::new(RefCell::new(HashMap::<gtk::ListItem, RowWidgets>::new()));
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(glib::clone!(
         #[weak]
         model,
         #[strong]
         runtime,
+        #[strong]
+        rows,
         move |_, obj| {
             let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
-            let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            let bubble = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            bubble.set_hexpand(true);
             let label = gtk::Label::builder()
                 .hexpand(true)
                 .wrap_mode(gtk::pango::WrapMode::WordChar)
                 .wrap(true)
                 .xalign(0.)
                 .selectable(true)
+                .css_classes(["message-body"])
                 .build();
             let refresh = glib::clone!(
                 #[weak]
@@ -214,26 +334,6 @@ pub fn new(
                     if crate::conversations::is_matrix_link(url) {
                         if let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() {
                             let row = obj.borrow::<Row>();
-                            if let Some(event) = row.item.as_event()
-                                && let Some(reply) = event.content().in_reply_to()
-                                && url
-                                    == row
-                                        .room
-                                        .room_id()
-                                        .matrix_to_event_uri(reply.event_id.clone())
-                                        .to_string()
-                            {
-                                let (action, target) = if show_threads
-                                    && let Some(root) = event.content().thread_root()
-                                {
-                                    ("win.open-thread", root.as_str().to_variant())
-                                } else {
-                                    ("win.jump-to-reply", reply.event_id.as_str().to_variant())
-                                };
-                                drop(row);
-                                let _ = label.activate_action(action, Some(&target));
-                                return glib::Propagation::Stop;
-                            }
                             let owner = row.room.client().user_id().unwrap().to_string();
                             drop(row);
                             let _ = label.activate_action(
@@ -247,87 +347,56 @@ pub fn new(
                     }
                 }
             ));
-            let heading = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let meta = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            meta.add_css_class("message-meta");
+            let sender = gtk::Label::builder()
+                .xalign(0.)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .css_classes(["sender-name"])
+                .build();
+            let time = gtk::Label::builder()
+                .xalign(0.)
+                .valign(gtk::Align::Center)
+                .css_classes(["message-time"])
+                .build();
+            meta.append(&sender);
+            meta.append(&time);
+
+            let reply_label = gtk::Label::builder()
+                .xalign(0.)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .single_line_mode(true)
+                .build();
+            let reply_quote = gtk::Button::builder()
+                .child(&reply_label)
+                .halign(gtk::Align::Start)
+                .css_classes(["flat", "reply-quote"])
+                .visible(false)
+                .build();
+            reply_quote.set_widget_name("reply-quote");
+
+            let content = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            content.set_hexpand(true);
+            content.append(&meta);
+            content.append(&reply_quote);
+            content.append(&label);
+
+            let card = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            card.set_hexpand(true);
             let file_icon = gtk::Image::new();
             file_icon.set_pixel_size(28);
+            file_icon.set_valign(gtk::Align::Center);
             file_icon.add_css_class("accent");
-            heading.append(&file_icon);
-            heading.append(&label);
-            row.append(&heading);
-            let reactions = gtk::FlowBox::builder()
-                .halign(gtk::Align::End)
-                .selection_mode(gtk::SelectionMode::None)
-                .column_spacing(3)
-                .row_spacing(2)
-                .build();
-            row.append(&reactions);
-            let picture = gtk::Picture::builder()
-                .content_fit(gtk::ContentFit::Contain)
-                .build();
-            let enlarge = gtk::Button::builder()
-                .child(&picture)
-                .halign(gtk::Align::Start)
-                .tooltip_text("Open full-size image")
-                .css_classes(["flat"])
-                .build();
-            enlarge.connect_clicked(glib::clone!(
-                #[weak]
-                item,
-                #[strong]
-                runtime,
-                move |button| {
-                    let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
-                        return;
-                    };
-                    let row = obj.borrow::<Row>();
-                    let Some((source, true)) = row.item.as_event().and_then(actions::attachment)
-                    else {
-                        return;
-                    };
-                    let Some(window) = button.root().and_downcast::<gtk::Window>() else {
-                        return;
-                    };
-                    let toast = button
-                        .ancestor(adw::ToastOverlay::static_type())
-                        .and_downcast::<adw::ToastOverlay>();
-                    let room = row.room.clone();
-                    let runtime = runtime.clone();
-                    glib::spawn_future_local(async move {
-                        if let Err(e) = view_image(room, source, runtime, &window).await
-                            && let Some(toast) = toast
-                        {
-                            toast.add_toast(adw::Toast::new(&e.to_string()));
-                        }
-                    });
-                }
-            ));
-            picture
-                .bind_property("visible", &enlarge, "visible")
-                .sync_create()
-                .build();
-            row.append(&enlarge);
-            let replies = gtk::Button::builder().halign(gtk::Align::Start).build();
-            replies.add_css_class("flat");
-            replies.add_css_class("accent");
-            row.append(&replies);
-            let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            line.set_margin_start(18);
-            line.set_margin_end(18);
-            line.set_margin_top(0);
-            line.set_margin_bottom(8);
-            let avatar = adw::Avatar::new(36, None, true);
-            avatar.set_valign(gtk::Align::Start);
-            line.append(&avatar);
-            row.set_hexpand(true);
-            row.set_spacing(6);
-            line.append(&row);
-            let tools = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            tools.set_valign(gtk::Align::Start);
+            card.append(&file_icon);
+            card.append(&content);
+
             let save = gtk::Button::builder()
                 .icon_name("folder-download-symbolic")
                 .tooltip_text("Download attachment")
+                .halign(gtk::Align::End)
+                .valign(gtk::Align::Start)
+                .css_classes(["flat"])
                 .build();
-            save.add_css_class("flat");
             save.connect_clicked(glib::clone!(
                 #[weak]
                 item,
@@ -371,15 +440,93 @@ pub fn new(
                     ));
                 }
             ));
-            save.set_halign(gtk::Align::End);
-            save.set_valign(gtk::Align::Start);
-            heading.append(&save);
-            heading.append(&receipt_button(item, &model));
+            let receipts = receipt_button(item, &model);
+            card.append(&save);
+            let heading = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            heading.append(&card);
+            heading.append(&receipts);
+            bubble.append(&heading);
+
+            let picture = gtk::Picture::builder()
+                .content_fit(gtk::ContentFit::Contain)
+                .build();
+            let enlarge = gtk::Button::builder()
+                .child(&picture)
+                .halign(gtk::Align::Start)
+                .tooltip_text("Open full-size image")
+                .css_classes(["flat", "image-preview"])
+                .build();
+            enlarge.connect_clicked(glib::clone!(
+                #[weak]
+                item,
+                #[strong]
+                runtime,
+                move |button| {
+                    let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
+                        return;
+                    };
+                    let row = obj.borrow::<Row>();
+                    let Some((source, true)) = row.item.as_event().and_then(actions::attachment)
+                    else {
+                        return;
+                    };
+                    let Some(window) = button.root().and_downcast::<gtk::Window>() else {
+                        return;
+                    };
+                    let toast = button
+                        .ancestor(adw::ToastOverlay::static_type())
+                        .and_downcast::<adw::ToastOverlay>();
+                    let room = row.room.clone();
+                    let runtime = runtime.clone();
+                    glib::spawn_future_local(async move {
+                        if let Err(e) = view_image(room, source, runtime, &window).await
+                            && let Some(toast) = toast
+                        {
+                            toast.add_toast(adw::Toast::new(&e.to_string()));
+                        }
+                    });
+                }
+            ));
+            picture
+                .bind_property("visible", &enlarge, "visible")
+                .sync_create()
+                .build();
+            bubble.append(&enlarge);
+
+            let reactions = gtk::FlowBox::builder()
+                .halign(gtk::Align::Start)
+                .selection_mode(gtk::SelectionMode::None)
+                .homogeneous(false)
+                .max_children_per_line(16)
+                .column_spacing(4)
+                .row_spacing(4)
+                .css_classes(["reactions-bar"])
+                .build();
+            bubble.append(&reactions);
+
+            let replies = gtk::Button::builder()
+                .halign(gtk::Align::Start)
+                .css_classes(["flat", "accent", "thread-link"])
+                .build();
+            bubble.append(&replies);
+
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            line.set_margin_start(18);
+            line.set_margin_end(18);
+            line.add_css_class("message-line");
+            let avatar = adw::Avatar::new(36, None, true);
+            avatar.set_valign(gtk::Align::Start);
+            line.append(&avatar);
+            line.append(&bubble);
+
+            let tools = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            tools.set_valign(gtk::Align::Start);
+            tools.add_css_class("message-tools");
             let more = gtk::Button::builder()
                 .icon_name("view-more-symbolic")
                 .tooltip_text("Message actions · Reply, react or edit")
+                .css_classes(["flat", "message-more"])
                 .build();
-            more.add_css_class("flat");
             more.connect_clicked(glib::clone!(
                 #[weak]
                 item,
@@ -395,7 +542,8 @@ pub fn new(
             more.set_visible(show_threads);
             tools.append(&more);
             line.append(&tools);
-            let outer = gtk::Box::new(gtk::Orientation::Vertical, 2);
+
+            let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
             let day = gtk::Label::new(None);
             day.add_css_class("caption-heading");
             day.add_css_class("dim-label");
@@ -415,13 +563,36 @@ pub fn new(
             outer.append(&divider);
             outer.append(&line);
             item.set_child(Some(&outer));
+            rows.borrow_mut().insert(
+                item.clone(),
+                RowWidgets {
+                    outer,
+                    divider,
+                    day,
+                    line,
+                    avatar,
+                    bubble,
+                    card,
+                    file_icon,
+                    meta,
+                    sender,
+                    time,
+                    reply_quote,
+                    reply_label,
+                    label,
+                    save,
+                    receipts,
+                    picture,
+                    reactions,
+                    chips: Rc::default(),
+                    replies,
+                    tools,
+                },
+            );
         }
     ));
     let downloads = Arc::new(Semaphore::new(3));
-    let previews = std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::<(
-        String,
-        gdk::MemoryTexture,
-    )>::new()));
+    let previews = Rc::new(RefCell::new(VecDeque::<(String, gdk::MemoryTexture)>::new()));
     model.connect_items_changed(glib::clone!(
         #[strong]
         previews,
@@ -433,198 +604,193 @@ pub fn new(
     ));
 
     let bound = range.clone();
+    let bind_rows = rows.clone();
     factory.connect_bind(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
         let object = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
         let row = object.borrow::<Row>();
         let event = row.item.as_event().unwrap();
-        let outer = item.child().unwrap();
-        outer.set_widget_name(event.event_id().map_or("local-message", |id| id.as_str()));
-        let divider = outer.first_child().unwrap();
-        divider.set_visible(row.day.is_some());
-        let day = divider
-            .first_child()
-            .unwrap()
-            .next_sibling()
-            .and_downcast::<gtk::Label>()
-            .unwrap();
-        day.set_text(row.day.as_deref().unwrap_or(""));
-        let line = outer.last_child().unwrap();
-        let avatar = line.first_child().and_downcast::<adw::Avatar>().unwrap();
+        let w = bind_rows.borrow()[item].clone();
+        w.outer
+            .set_widget_name(event.event_id().map_or("local-message", |id| id.as_str()));
+        w.divider.set_visible(row.day.is_some());
+        w.day.set_text(row.day.as_deref().unwrap_or(""));
         let message = matches!(
             event.content(),
             matrix_sdk_ui::timeline::TimelineItemContent::MsgLike(_)
         );
-        avatar.set_visible(message && !row.continuation);
-        line.set_margin_start(if row.continuation { 66 } else { 18 });
-        line.add_css_class("message-line");
+        w.avatar.set_visible(message && !row.continuation);
+        w.line
+            .set_margin_start(if row.continuation { 66 } else { 18 });
         if message && !row.continuation {
-            line.add_css_class("new-sender");
+            w.line.add_css_class("new-sender");
         } else {
-            line.remove_css_class("new-sender");
+            w.line.remove_css_class("new-sender");
         }
         for (class, active) in [
             ("joined-above", row.continuation),
             ("joined-below", row.continues),
         ] {
             if active {
-                line.add_css_class(class);
+                w.line.add_css_class(class);
             } else {
-                line.remove_css_class(class);
+                w.line.remove_css_class(class);
             }
         }
-        line.set_margin_bottom(0);
         if message {
-            line.remove_css_class("dim-label");
+            w.line.remove_css_class("dim-label");
         } else {
-            line.add_css_class("dim-label");
+            w.line.add_css_class("dim-label");
         }
-        avatar.set_text(Some(actions::sender_name(event)));
-        avatar.set_tooltip_text(Some(event.sender().as_str()));
+        let sender_display = actions::sender_name(event);
+        w.avatar.set_text(Some(sender_display));
+        w.avatar.set_tooltip_text(Some(event.sender().as_str()));
         let uri = match event.sender_profile() {
             matrix_sdk_ui::timeline::TimelineDetails::Ready(profile) => profile.avatar_url.clone(),
             _ => None,
         };
         let weak_item = item.downgrade();
         let expected = object.downgrade();
-        avatars.bind(&avatar, row.room.client(), uri, move || {
+        avatars.bind(&w.avatar, row.room.client(), uri, move || {
             weak_item.upgrade().is_some_and(|i| {
                 i.item().and_downcast::<glib::BoxedAnyObject>() == expected.upgrade()
             })
         });
-        let tools = line.last_child().unwrap();
         let attach = actions::attachment(event);
-        tools.set_visible(message && show_threads);
-        let widget = tools.prev_sibling().unwrap();
+        w.tools.set_visible(message && show_threads);
         for (class, enabled) in [
             ("message-bubble", message),
             ("outgoing", message && event.is_own()),
         ] {
             if enabled {
-                widget.add_css_class(class);
+                w.bubble.add_css_class(class);
             } else {
-                widget.remove_css_class(class);
+                w.bubble.remove_css_class(class);
             }
         }
-        let speaker = event
-            .sender()
-            .as_bytes()
-            .iter()
-            .fold(0usize, |n, &b| n.wrapping_mul(31).wrapping_add(b as usize))
-            % crate::appearance::SPEAKERS.len();
-        for index in 0..crate::appearance::SPEAKERS.len() {
-            let class = format!("speaker-{index}");
+        let speaker = crate::appearance::speaker_index(event.sender().as_str());
+        for (index, class) in SPEAKER_CLASSES.iter().enumerate() {
             if message && !event.is_own() && index == speaker {
-                widget.add_css_class(&class);
+                w.bubble.add_css_class(class);
             } else {
-                widget.remove_css_class(&class);
+                w.bubble.remove_css_class(class);
             }
         }
-        let heading = widget.first_child().unwrap();
-        let icon = heading.first_child().and_downcast::<gtk::Image>().unwrap();
-        icon.set_visible(attach.is_some());
+        let show_meta = message && !row.continuation;
+        w.meta.set_visible(show_meta);
+        // Merged rows hide the header, so keep their send time one hover away.
+        let time = (message && row.continuation).then(|| actions::event_time(event));
+        w.bubble.set_tooltip_text(time.as_deref());
+        if show_meta {
+            w.sender.set_text(sender_display);
+            w.sender.set_tooltip_text(Some(event.sender().as_str()));
+            let suffix = actions::event_meta_suffix(event);
+            w.time
+                .set_text(&format!("{}{suffix}", actions::event_time(event)));
+        }
+        if let Some(reply) = event.content().in_reply_to()
+            && let Some(markup) = actions::reply_markup(event)
+        {
+            w.reply_label.set_markup(&markup);
+            if show_threads && let Some(root) = event.content().thread_root() {
+                w.reply_quote
+                    .set_action_target_value(Some(&root.as_str().to_variant()));
+                w.reply_quote.set_action_name(Some("win.open-thread"));
+                w.reply_quote.set_tooltip_text(Some("Open thread"));
+            } else {
+                w.reply_quote
+                    .set_action_target_value(Some(&reply.event_id.as_str().to_variant()));
+                w.reply_quote.set_action_name(Some("win.jump-to-reply"));
+                w.reply_quote
+                    .set_tooltip_text(Some("Jump to original message"));
+            }
+            w.reply_quote.set_visible(true);
+        } else {
+            w.reply_quote.set_visible(false);
+            w.reply_quote.set_action_name(None);
+            w.reply_quote.set_action_target_value(None);
+        }
+        w.file_icon.set_visible(attach.is_some());
         if attach.is_some() {
-            heading.add_css_class("attachment-card");
+            w.card.add_css_class("attachment-card");
             let name = event.content().as_message().map(|m| m.body()).unwrap_or("");
             let (content_type, _) = gio::content_type_guess(Some(std::path::Path::new(name)), None);
-            icon.set_from_gicon(&gio::content_type_get_symbolic_icon(&content_type));
-            icon.set_tooltip_text(Some(&gio::content_type_get_description(&content_type)));
+            w.file_icon
+                .set_from_gicon(&gio::content_type_get_symbolic_icon(&content_type));
+            w.file_icon
+                .set_tooltip_text(Some(&gio::content_type_get_description(&content_type)));
         } else {
-            heading.remove_css_class("attachment-card");
+            w.card.remove_css_class("attachment-card");
         }
-        let label = icon.next_sibling().and_downcast::<gtk::Label>().unwrap();
-        label.next_sibling().unwrap().set_visible(attach.is_some());
-        row.render(&label);
-        bound.bind(item, &label);
-        let reactions = heading
-            .next_sibling()
-            .and_downcast::<gtk::FlowBox>()
-            .unwrap();
-        while let Some(child) = reactions.first_child() {
-            reactions.remove(&child);
-        }
-        reactions.set_visible(!event.reactions().is_empty());
-        for (emoji, senders) in event.reactions().iter() {
-            let button = gtk::Button::with_label(&format!("{emoji} {}", senders.len()));
-            button.add_css_class("reaction-chip");
-            button.set_widget_name("reaction-chip");
-            if row
-                .room
-                .client()
-                .user_id()
-                .is_some_and(|id| senders.contains_key(id))
-            {
-                button.add_css_class("accent");
+        w.save.set_visible(attach.is_some());
+        row.render(&w.label);
+        bound.bind(item, &w.label);
+        let reactions = event.reactions();
+        w.reactions.set_visible(!reactions.is_empty());
+        let own = row.room.client().user_id().map(ToOwned::to_owned);
+        let live = row.timeline.strong_count() > 0;
+        let mut chips = w.chips.borrow_mut();
+        for (index, (emoji, senders)) in reactions.iter().enumerate() {
+            if chips.len() == index {
+                let chip = Chip::new(item, &runtime);
+                w.reactions.insert(&chip.button, -1);
+                chips.push(chip);
+            }
+            let chip = &chips[index];
+            chip.button.set_label(&format!("{emoji} {}", senders.len()));
+            if own.as_ref().is_some_and(|id| senders.contains_key(id)) {
+                chip.button.add_css_class("accent");
+            } else {
+                chip.button.remove_css_class("accent");
             }
             let names = senders
                 .keys()
                 .map(|id| id.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            button.set_tooltip_text(Some(&names));
-            let timeline = row.timeline.clone();
-            button.set_sensitive(timeline.strong_count() > 0);
-            let emoji = emoji.clone();
-            let id = event.identifier();
-            let runtime = runtime.clone();
-            button.connect_clicked(move |button| {
-                let Some(timeline) = timeline.upgrade() else {
-                    return;
-                };
-                let id = id.clone();
-                let emoji = emoji.clone();
-                let job = runtime.spawn(async move { timeline.toggle_reaction(&id, &emoji).await });
-                let toast = button
-                    .ancestor(adw::ToastOverlay::static_type())
-                    .and_downcast::<adw::ToastOverlay>();
-                glib::spawn_future_local(async move {
-                    if let Ok(Err(error)) = job.await
-                        && let Some(toast) = toast
-                    {
-                        toast.add_toast(adw::Toast::new(&error.to_string()));
-                    }
-                });
-            });
-            reactions.insert(&button, -1);
+            chip.button.set_tooltip_text(Some(&names));
+            chip.button.set_sensitive(live);
+            chip.emoji.replace(emoji.clone());
+            chip.show(true);
         }
-        let receipts = heading
-            .last_child()
-            .and_downcast::<gtk::MenuButton>()
-            .unwrap();
-        receipts.popdown();
-        receipts.set_visible(message && event.event_id().is_some());
-        let replies = widget.last_child().and_downcast::<gtk::Button>().unwrap();
-        replies.set_visible(false);
+        for chip in chips.iter().skip(reactions.len()) {
+            chip.show(false);
+        }
+        drop(chips);
+        w.receipts.popdown();
+        w.receipts
+            .set_visible(message && event.event_id().is_some());
+        w.replies.set_visible(false);
+        w.replies.set_action_name(None);
+        w.replies.set_action_target_value(None);
         let thread = event
             .content()
-            .thread_root()
-            .map(|root| (root, "Open thread".to_owned()))
-            .or_else(|| {
-                let n = event.content().thread_summary()?.num_replies;
-                (n > 0).then_some((
+            .thread_summary()
+            .filter(|summary| summary.num_replies > 0)
+            .and_then(|summary| {
+                let n = summary.num_replies;
+                Some((
                     event.event_id()?.to_owned(),
                     format!(
                         "Open thread · {n} {}",
                         if n == 1 { "reply" } else { "replies" }
                     ),
                 ))
+            })
+            .or_else(|| {
+                event
+                    .content()
+                    .thread_root()
+                    .map(|root| (root, "Open thread".to_owned()))
             });
         if show_threads && let Some((id, title)) = thread {
-            replies.set_label(&title);
-            replies.set_action_target_value(Some(&id.as_str().to_variant()));
-            replies.set_action_name(Some("win.open-thread"));
-            replies.set_visible(true);
-        } else if let Some(reply) = event.content().in_reply_to() {
-            replies.set_label("Go to original message");
-            replies.set_action_target_value(Some(&reply.event_id.as_str().to_variant()));
-            replies.set_action_name(Some("win.jump-to-reply"));
-            replies.set_visible(true);
+            w.replies.set_label(&title);
+            w.replies
+                .set_action_target_value(Some(&id.as_str().to_variant()));
+            w.replies.set_action_name(Some("win.open-thread"));
+            w.replies.set_visible(true);
         }
-        let picture = replies
-            .prev_sibling()
-            .and_then(|b| b.first_child())
-            .and_downcast::<gtk::Picture>()
-            .unwrap();
+        let picture = w.picture.clone();
         picture.set_paintable(gdk::Paintable::NONE);
         picture.set_visible(false);
         let Some((original, true)) = attach else {
@@ -721,6 +887,10 @@ pub fn new(
     let unbound = range.clone();
     factory
         .connect_unbind(move |_, obj| unbound.unbind(obj.downcast_ref::<gtk::ListItem>().unwrap()));
+    factory.connect_teardown(move |_, obj| {
+        rows.borrow_mut()
+            .remove(obj.downcast_ref::<gtk::ListItem>().unwrap());
+    });
     let list = gtk::ListView::new(
         Some({
             let selection = gtk::SingleSelection::new(Some(model.clone()));
@@ -757,38 +927,43 @@ pub fn update(
         .count()
         .saturating_sub(1);
     let start = start.saturating_sub(1);
-    let date = |item: &TimelineItem| {
-        let timestamp = item.as_event()?.timestamp();
-        glib::DateTime::from_unix_local((u64::from(timestamp.get()) / 1000) as i64)
-            .ok()?
-            .format("%A, %e %B %Y")
-            .ok()
-    };
-    let joined = |left: &TimelineItem, right: &TimelineItem| {
-        left.as_event().zip(right.as_event()).is_some_and(|(a, b)| {
-            a.sender() == b.sender()
-                && a.content().as_message().is_some()
-                && b.content().as_message().is_some()
-                && date(left) == date(right)
-        })
-    };
-    let added: Vec<_> = next[start..next.len() - tail]
+    let end = next.len() - tail;
+    // Each added row compares with both neighbours: format every date once.
+    let first = start.saturating_sub(1);
+    let dates: Vec<_> = next[first..(end + 1).min(next.len())]
         .iter()
-        .enumerate()
-        .map(|(offset, item)| {
-            let today = date(item);
-            let previous = (start + offset).checked_sub(1).and_then(|i| date(&next[i]));
+        .map(|item| {
+            let timestamp = item.as_event()?.timestamp();
+            glib::DateTime::from_unix_local((u64::from(timestamp.get()) / 1000) as i64)
+                .ok()?
+                .format(day_format())
+                .ok()
+        })
+        .collect();
+    let date = |index: usize| dates.get(index.checked_sub(first)?)?.as_ref();
+    let joined = |left: usize, right: usize| {
+        next[left]
+            .as_event()
+            .zip(next[right].as_event())
+            .is_some_and(|(a, b)| {
+                a.sender() == b.sender()
+                    && a.content().as_message().is_some()
+                    && b.content().as_message().is_some()
+                    && u64::from(b.timestamp().get()).abs_diff(u64::from(a.timestamp().get()))
+                        <= GROUP_GAP_MS
+                    && date(left) == date(right)
+            })
+    };
+    let added: Vec<_> = (start..end)
+        .map(|index| {
+            let previous = index.checked_sub(1);
             glib::BoxedAnyObject::new(Row {
-                continuation: (start + offset)
-                    .checked_sub(1)
-                    .is_some_and(|i| joined(&next[i], item)),
-                continues: next
-                    .get(start + offset + 1)
-                    .is_some_and(|later| joined(item, later)),
-                day: today
-                    .filter(|v| Some(v) != previous.as_ref())
+                continuation: previous.is_some_and(|p| joined(p, index)),
+                continues: index + 1 < next.len() && joined(index, index + 1),
+                day: date(index)
+                    .filter(|v| Some(*v) != previous.and_then(date))
                     .map(|v| v.to_string()),
-                item: item.clone(),
+                item: next[index].clone(),
                 timeline: timeline.map(Arc::downgrade).unwrap_or_default(),
                 room: room.clone(),
             })
@@ -835,5 +1010,13 @@ mod tests {
     #[test]
     fn corrupt_image() {
         assert!(decode(vec![1, 2, 3], 256).is_err());
+    }
+    #[test]
+    fn ordinal_day_languages() {
+        assert!(ordinal_day("de_DE.UTF-8"));
+        assert!(ordinal_day("de"));
+        assert!(!ordinal_day("en_US.UTF-8"));
+        assert!(!ordinal_day("C"));
+        assert!(!ordinal_day("dev"));
     }
 }

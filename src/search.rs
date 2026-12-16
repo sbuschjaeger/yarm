@@ -1,10 +1,11 @@
 use super::State;
 use crate::backend::room_name;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use gtk::{gdk, glib, prelude::*};
 use matrix_sdk::{Room, ruma::OwnedEventId};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -13,6 +14,106 @@ use tokio::runtime::Runtime;
 
 pub type Open = Rc<dyn Fn(Room, Option<crate::backend::Focus>)>;
 type Hit = (Room, Option<OwnedEventId>);
+
+/// Upper bound character for Tantivy range-based prefix queries on `SimpleTokenizer` text fields.
+/// U+2FA1D is alphanumeric, lowercase, and sorts after BMP scripts (Latin, Greek, Cyrillic, CJK).
+const PREFIX_UPPER: char = '\u{2fa1d}';
+/// Tantivy's default `RemoveLongFilter` drops tokens of 40 bytes or more.
+const TANTIVY_TOKEN_BYTE_LIMIT: usize = 40;
+
+fn compact_excerpt(body: &str) -> String {
+    body.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(150)
+        .collect()
+}
+
+pub(crate) fn tantivy_query(raw: &str) -> Option<String> {
+    let lowered = raw.to_lowercase();
+    let clauses: Vec<String> = lowered
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty() && token.len() < TANTIVY_TOKEN_BYTE_LIMIT)
+        .map(|token| {
+            if token.chars().count() >= 3
+                && token.len() + PREFIX_UPPER.len_utf8() < TANTIVY_TOKEN_BYTE_LIMIT
+            {
+                format!("+body:[{token} TO {token}{PREFIX_UPPER}]")
+            } else {
+                format!("+\"{token}\"")
+            }
+        })
+        .collect();
+    (!clauses.is_empty()).then(|| clauses.join(" "))
+}
+
+fn matches_all_terms(text: &str, query: &str) -> bool {
+    let lower = text.to_lowercase();
+    let query_lower = query.to_lowercase();
+    let mut terms = query_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .peekable();
+    if terms.peek().is_some() {
+        terms.all(|term| lower.contains(term))
+    } else {
+        query_lower
+            .split_whitespace()
+            .all(|term| lower.contains(term))
+    }
+}
+
+fn find_ci_span(text: &str, needle: &str) -> Option<(usize, usize)> {
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_chars.is_empty() {
+        return None;
+    }
+    let text_chars: Vec<(usize, char)> = text.char_indices().collect();
+    for start_idx in 0..text_chars.len() {
+        let mut ti = start_idx;
+        let mut ni = 0;
+        while ti < text_chars.len() && ni < needle_chars.len() {
+            let mut matched = true;
+            for lc in text_chars[ti].1.to_lowercase() {
+                if ni >= needle_chars.len() || needle_chars[ni] != lc {
+                    matched = false;
+                    break;
+                }
+                ni += 1;
+            }
+            if !matched {
+                break;
+            }
+            ti += 1;
+        }
+        if ni == needle_chars.len() {
+            let start = text_chars[start_idx].0;
+            let end = text_chars.get(ti).map_or(text.len(), |(pos, _)| *pos);
+            return Some((start, end));
+        }
+    }
+    None
+}
+
+fn highlight_excerpt(excerpt: &str, needle: &str) -> String {
+    let trimmed = needle.trim();
+    let span = find_ci_span(excerpt, trimmed).or_else(|| {
+        trimmed
+            .split_whitespace()
+            .find_map(|term| find_ci_span(excerpt, term))
+    });
+    if let Some((start, end)) = span {
+        format!(
+            "{}<b>{}</b>{}",
+            glib::markup_escape_text(&excerpt[..start]),
+            glib::markup_escape_text(&excerpt[start..end]),
+            glib::markup_escape_text(&excerpt[end..])
+        )
+    } else {
+        glib::markup_escape_text(excerpt).to_string()
+    }
+}
 
 pub(crate) fn result_message(
     event: &matrix_sdk::deserialized_responses::TimelineEvent,
@@ -30,9 +131,13 @@ pub(crate) fn result_message(
         let id = relation?.get("event_id")?.as_str()?.try_into().ok()?;
         (id, content.get("m.new_content")?.get("body")?.as_str()?)
     } else {
-        (event.event_id()?.to_owned(), content.get("body")?.as_str()?)
+        let body = content
+            .get("body")
+            .and_then(|v| v.as_str())
+            .or_else(|| content.get("filename").and_then(|v| v.as_str()))?;
+        (event.event_id()?.to_owned(), body)
     };
-    Some((id, body.chars().take(150).collect()))
+    Some((id, compact_excerpt(body)))
 }
 
 fn matches(text: &str, query: &str) -> bool {
@@ -42,6 +147,54 @@ fn matches(text: &str, query: &str) -> bool {
         .to_lowercase()
         .chars()
         .all(|needle| chars.any(|c| c == needle))
+}
+
+fn room_match_rank(
+    name: &str,
+    alias: Option<&str>,
+    group: &str,
+    room_id: &str,
+    query: &str,
+) -> Option<u8> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let name_lower = name.to_lowercase();
+    if name_lower == q {
+        return Some(0);
+    }
+    if name_lower.starts_with(&q) {
+        return Some(1);
+    }
+    if name_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.starts_with(&q))
+    {
+        return Some(2);
+    }
+    if name_lower.contains(&q) {
+        return Some(3);
+    }
+    let alias_lower = alias.map(str::to_lowercase);
+    let group_lower = group.to_lowercase();
+    if alias_lower
+        .as_deref()
+        .is_some_and(|a| a.contains(&q) || a.strip_prefix('#').is_some_and(|s| s.starts_with(&q)))
+        || group_lower.contains(&q)
+    {
+        return Some(4);
+    }
+    if room_id.to_lowercase().contains(&q) {
+        return Some(5);
+    }
+    if matches(&name_lower, &q) {
+        return Some(6);
+    }
+    if alias_lower.as_deref().is_some_and(|a| matches(a, &q)) || matches(&group_lower, &q) {
+        return Some(7);
+    }
+    None
 }
 
 pub(super) fn install(
@@ -166,8 +319,11 @@ pub(super) fn install(
             hits.borrow_mut().clear();
             results.splice(0, results.n_items(), &[]);
             let query = entry.text().to_string();
+            let trimmed = query.trim().to_owned();
             let accounts = state.borrow();
-            if scope.get() != 2 {
+            let indexing = !accounts.indexing.is_empty();
+            let current_scope = scope.get();
+            if current_scope != 2 {
                 let mut candidates = Vec::new();
                 for (account, rooms) in &accounts.rooms {
                     for room in rooms {
@@ -177,30 +333,43 @@ pub(super) fn install(
                             .get(&(account.clone(), room.room_id().to_string()))
                             .map(String::as_str)
                             .unwrap_or("");
-                        if matches(&name, &query)
-                            || matches(room.room_id().as_str(), &query)
-                            || matches(group, &query)
-                            || room
-                                .canonical_alias()
-                                .is_some_and(|a| matches(a.as_str(), &query))
-                        {
+                        if let Some(rank) = room_match_rank(
+                            &name,
+                            room.canonical_alias().as_deref().map(|a| a.as_str()),
+                            group,
+                            room.room_id().as_str(),
+                            &trimmed,
+                        ) {
                             let recent = accounts
                                 .recent
                                 .iter()
                                 .position(|(a, r)| a == account && r == room.room_id().as_str());
-                            candidates.push((recent, room.is_favourite(), name, account, room));
+                            candidates.push((
+                                rank,
+                                recent,
+                                room.is_favourite(),
+                                name,
+                                account,
+                                room,
+                            ));
                         }
                     }
                 }
-                candidates.sort_by_key(|(recent, favorite, name, _, room)| {
+                candidates.sort_by_key(|(rank, recent, favorite, name, _, room)| {
                     (
+                        *rank,
                         recent.unwrap_or(usize::MAX),
                         !favorite,
                         std::cmp::Reverse(room.recency_stamp()),
                         name.to_lowercase(),
                     )
                 });
-                for (_, _, name, account, room) in candidates.into_iter().take(40) {
+                let room_limit = if current_scope == 0 && !trimmed.is_empty() {
+                    8
+                } else {
+                    40
+                };
+                for (_, _, _, name, account, room) in candidates.into_iter().take(room_limit) {
                     results.append(&format!(
                         "<b>{}</b>\n<small>{}</small>",
                         glib::markup_escape_text(&name),
@@ -209,12 +378,18 @@ pub(super) fn install(
                     hits.borrow_mut().push((room.clone(), None));
                 }
             }
-            status.set_text(if hits.borrow().is_empty() {
-                "No matching rooms"
-            } else {
-                ""
-            });
-            if query.is_empty() || scope.get() == 1 {
+            if trimmed.is_empty() || current_scope == 1 {
+                status.set_text(if current_scope == 2 {
+                    if indexing {
+                        "Type to search messages (indexing older history in background…)"
+                    } else {
+                        "Type to search local message history"
+                    }
+                } else if hits.borrow().is_empty() {
+                    "No matching rooms"
+                } else {
+                    ""
+                });
                 return;
             }
             let clients: Vec<_> = accounts
@@ -222,7 +397,36 @@ pub(super) fn install(
                 .values()
                 .filter_map(|rooms| rooms.first().map(Room::client))
                 .collect();
-            status.set_text("Searching locally available history…");
+            let loaded_hits: Vec<_> = accounts
+                .selected
+                .as_ref()
+                .map(|(_, room)| {
+                    accounts
+                        .events
+                        .iter()
+                        .filter_map(|item| item.as_event())
+                        .filter_map(|event| {
+                            let id = event.event_id()?.to_owned();
+                            let body = event.content().as_message()?.body();
+                            if !matches_all_terms(body, &trimmed) {
+                                return None;
+                            }
+                            Some((
+                                room.clone(),
+                                Some(event.timestamp()),
+                                id,
+                                event.sender().to_string(),
+                                compact_excerpt(body),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            status.set_text(if indexing {
+                "Searching locally available history (indexing older messages…)…"
+            } else {
+                "Searching locally available history…"
+            });
             glib::spawn_future_local(glib::clone!(
                 #[strong]
                 request,
@@ -243,24 +447,62 @@ pub(super) fn install(
                     if generation.get() != seq {
                         return;
                     }
-                    let needle = query.clone();
+                    let needle = trimmed.clone();
+                    let index_query = tantivy_query(&trimmed);
                     let task = runtime.spawn(async move {
                         let mut found = Vec::new();
+                        let mut seen = HashSet::new();
                         let mut errors = Vec::new();
-                        for client in clients {
-                            let mut pages =
-                                Box::pin(client.search_messages(query.clone()).build_events());
-                            let mut count = 0;
-                            while count < max_hits + 1 {
-                                match pages.next().await {
-                                    Some(Ok(page)) => {
-                                        count += page.len();
-                                        for (room, event) in page {
-                                            if let Some(room) = client.get_room(&room) {
+                        for hit in loaded_hits {
+                            let key = (
+                                hit.0
+                                    .client()
+                                    .user_id()
+                                    .map(|u| u.to_string())
+                                    .unwrap_or_default(),
+                                hit.0.room_id().to_owned(),
+                                hit.2.clone(),
+                            );
+                            if seen.insert(key) {
+                                found.push(hit);
+                            }
+                        }
+                        if let Some(index_query) = index_query {
+                            for client in clients {
+                                let account =
+                                    client.user_id().map(|u| u.to_string()).unwrap_or_default();
+                                let mut pages =
+                                    Box::pin(client.search_messages(index_query.clone()).build());
+                                let mut count = 0;
+                                while count < max_hits + 1 {
+                                    match pages.next().await {
+                                        Some(Ok(page)) => {
+                                            let loads = page.into_iter().filter_map(
+                                                |(room_id, _ts, event_id)| {
+                                                    let room = client.get_room(&room_id)?;
+                                                    Some(async move {
+                                                        room.load_or_fetch_event(&event_id, None)
+                                                            .await
+                                                            .ok()
+                                                            .map(|event| (room, event))
+                                                    })
+                                                },
+                                            );
+                                            let loaded: Vec<_> =
+                                                stream::iter(loads).buffered(10).collect().await;
+                                            for (room, event) in loaded.into_iter().flatten() {
                                                 let Some((id, excerpt)) = result_message(&event)
                                                 else {
                                                     continue;
                                                 };
+                                                let key = (
+                                                    account.clone(),
+                                                    room.room_id().to_owned(),
+                                                    id.clone(),
+                                                );
+                                                if !seen.insert(key) {
+                                                    continue;
+                                                }
                                                 let sender = event
                                                     .sender()
                                                     .map(|s| s.to_string())
@@ -272,14 +514,15 @@ pub(super) fn install(
                                                     sender,
                                                     excerpt,
                                                 ));
+                                                count += 1;
                                             }
                                         }
+                                        Some(Err(e)) => {
+                                            errors.push(e.to_string());
+                                            break;
+                                        }
+                                        None => break,
                                     }
-                                    Some(Err(e)) => {
-                                        errors.push(e.to_string());
-                                        break;
-                                    }
-                                    None => break,
                                 }
                             }
                         }
@@ -293,7 +536,8 @@ pub(super) fn install(
                     }
                     match result {
                         Ok((found, errors)) => {
-                            more.set_visible(found.len() > max_hits && max_hits < 240);
+                            let message_count = found.len();
+                            more.set_visible(message_count > max_hits && max_hits < 240);
                             for (room, ts, event, sender, excerpt) in
                                 found.into_iter().take(max_hits)
                             {
@@ -314,27 +558,26 @@ pub(super) fn install(
                                     sender
                                 );
                                 let mut markup = glib::markup_escape_text(&title).to_string();
-                                let folded = excerpt.to_ascii_lowercase();
-                                if let Some(at) = folded.find(&needle.to_ascii_lowercase()) {
-                                    markup.push_str(&glib::markup_escape_text(&excerpt[..at]));
-                                    markup.push_str("<b>");
-                                    markup.push_str(&glib::markup_escape_text(
-                                        &excerpt[at..at + needle.len()],
-                                    ));
-                                    markup.push_str("</b>");
-                                    markup.push_str(&glib::markup_escape_text(
-                                        &excerpt[at + needle.len()..],
-                                    ));
-                                } else {
-                                    markup.push_str(&glib::markup_escape_text(&excerpt));
-                                }
+                                markup.push_str(&highlight_excerpt(&excerpt, &needle));
                                 results.append(&markup);
                                 hits.borrow_mut().push((room, Some(event)));
                             }
-                            status.set_text(if !errors.is_empty() {
+                            status.set_text(if !errors.is_empty() && message_count == 0 {
                                 &errors[0]
                             } else if hits.borrow().is_empty() {
-                                "No results in locally available history"
+                                if indexing {
+                                    "No results yet — indexing older history in background…"
+                                } else {
+                                    "No results in locally available history"
+                                }
+                            } else if message_count == 0 {
+                                if indexing {
+                                    "Matching rooms only — indexing older message history…"
+                                } else {
+                                    "Matching rooms only — no message hits in locally available history"
+                                }
+                            } else if indexing {
+                                "Locally available history (indexing older messages…)"
                             } else {
                                 "Locally available history"
                             });
@@ -412,14 +655,13 @@ pub(super) fn install(
     }
     rows.connect_activate(glib::clone!(
         #[strong]
-        panel,
+        dismiss,
         #[strong]
-        generation,
+        hits,
         move |_, row| {
             let selected = hits.borrow().get(row as usize).cloned();
             if let Some((room, event)) = selected {
-                generation.set(generation.get() + 1);
-                panel.set_visible(false);
+                dismiss();
                 open(room, event.map(crate::backend::Focus::Event));
             }
         }
@@ -486,7 +728,9 @@ pub(super) fn install(
         #[upgrade_or]
         glib::Propagation::Proceed,
         move |_, key, _, mods| {
-            if key == gdk::Key::k && mods.contains(gdk::ModifierType::CONTROL_MASK) {
+            if matches!(key, gdk::Key::k | gdk::Key::K)
+                && mods.contains(gdk::ModifierType::CONTROL_MASK)
+            {
                 show.activate(None);
                 return glib::Propagation::Stop;
             }
@@ -534,5 +778,88 @@ mod tests {
     fn fuzzy_order() {
         assert!(matches("Research Team", "rstm"));
         assert!(!matches("Research Team", "z"));
+    }
+
+    #[test]
+    fn room_search_prefers_direct_name_matches_over_fuzzy_and_room_ids() {
+        let exact = room_match_rank("Ewald", None, "People", "!abc:example.org", "Ewald");
+        let prefix = room_match_rank("Ewald Meyer", None, "People", "!def:example.org", "ewald");
+        let word = room_match_rank("Dr. Ewald", None, "People", "!ghi:example.org", "ewald");
+        let fuzzy = room_match_rank(
+            "New workshop all-hands discussion",
+            None,
+            "Rooms",
+            "!jkl:example.org",
+            "ewald",
+        );
+        let opaque_id = room_match_rank(
+            "Unrelated Room",
+            None,
+            "Rooms",
+            "!xEzWqAjL1d:ls12-com.cs.tu-dortmund.de",
+            "ewald",
+        );
+        assert_eq!(exact, Some(0));
+        assert_eq!(prefix, Some(1));
+        assert_eq!(word, Some(2));
+        assert_eq!(fuzzy, Some(6));
+        assert_eq!(opaque_id, None);
+        assert!(exact < prefix && prefix < word && word < fuzzy);
+    }
+
+    #[test]
+    fn tantivy_query_handles_prefixes_conjunction_punctuation_and_unicode() {
+        assert_eq!(
+            tantivy_query("feasib").as_deref(),
+            Some("+body:[feasib TO feasib\u{2fa1d}]")
+        );
+        assert_eq!(
+            tantivy_query("Matthias Feurer").as_deref(),
+            Some("+body:[matthias TO matthias\u{2fa1d}] +body:[feurer TO feurer\u{2fa1d}]")
+        );
+        assert_eq!(tantivy_query("in AI").as_deref(), Some("+\"in\" +\"ai\""));
+        assert_eq!(
+            tantivy_query("@matthias:example.org").as_deref(),
+            Some(
+                "+body:[matthias TO matthias\u{2fa1d}] +body:[example TO example\u{2fa1d}] +body:[org TO org\u{2fa1d}]"
+            )
+        );
+        assert_eq!(
+            tantivy_query("AND (14:30) [draft").as_deref(),
+            Some("+body:[and TO and\u{2fa1d}] +\"14\" +\"30\" +body:[draft TO draft\u{2fa1d}]")
+        );
+        assert_eq!(
+            tantivy_query("Prüf").as_deref(),
+            Some("+body:[prüf TO prüf\u{2fa1d}]")
+        );
+        assert_eq!(tantivy_query(":::()[]").as_deref(), None);
+        let long = "a".repeat(38);
+        assert_eq!(
+            tantivy_query(&long).as_deref(),
+            Some(format!("+\"{long}\"").as_str())
+        );
+        let too_long = "a".repeat(45);
+        assert_eq!(tantivy_query(&too_long).as_deref(), None);
+    }
+
+    #[test]
+    fn highlight_and_term_matching_work_with_unicode_and_multiword() {
+        assert!(matches_all_terms(
+            "Meeting with Matthias Feurer about Prüfung",
+            "feurer prüf"
+        ));
+        assert!(!matches_all_terms("Meeting with Matthias", "feurer"));
+        assert_eq!(
+            highlight_excerpt("This is a feasibility review", "feasib"),
+            "This is a <b>feasib</b>ility review"
+        );
+        assert_eq!(
+            highlight_excerpt("PRÜFUNG tomorrow", "prüf"),
+            "<b>PRÜF</b>UNG tomorrow"
+        );
+        assert_eq!(
+            highlight_excerpt("Feurer met Matthias <today>", "matthias feurer"),
+            "Feurer met <b>Matthias</b> &lt;today&gt;"
+        );
     }
 }

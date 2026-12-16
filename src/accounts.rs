@@ -304,12 +304,19 @@ pub(super) fn install(
         #[strong]
         selected,
         #[strong]
+        state,
+        #[strong]
         runtime,
         #[strong]
         status,
         move |button| {
             let Some(account) = selected() else { return };
             let name = account.name();
+            let was_paused = state
+                .borrow()
+                .accounts
+                .get(&name)
+                .is_none_or(|(_, job)| job.is_none());
             let dialog = gtk::AlertDialog::builder()
                 .message(format!("Sign out {name}?"))
                 .detail("This removes this device’s credentials and local Matrix store.")
@@ -347,8 +354,18 @@ pub(super) fn install(
                         Ok(Ok(())) => {
                             let _ = tx.send(Update::Removed(name)).await;
                         }
-                        Ok(Err(e)) => status.set_text(&e.to_string()),
-                        Err(e) => status.set_text(&e.to_string()),
+                        Ok(Err(e)) => {
+                            status.set_text(&e.to_string());
+                            if !was_paused {
+                                let _ = tx.send(Update::Paused(name, false)).await;
+                            }
+                        }
+                        Err(e) => {
+                            status.set_text(&e.to_string());
+                            if !was_paused {
+                                let _ = tx.send(Update::Paused(name, false)).await;
+                            }
+                        }
                     }
                 }
             ));

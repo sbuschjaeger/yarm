@@ -34,6 +34,7 @@ type SelectSidebarRoom = Rc<dyn Fn(Option<&Room>)>;
 #[derive(Default)]
 struct State {
     offline: std::collections::BTreeSet<String>,
+    indexing: std::collections::BTreeSet<String>,
     select_sidebar_room: Option<SelectSidebarRoom>,
     silenced: std::collections::BTreeSet<String>,
     sliding: BTreeMap<String, Arc<matrix_sdk_ui::room_list_service::RoomListService>>,
@@ -53,6 +54,9 @@ struct State {
     unread_count: u64,
     after_receipt: bool,
     focus_event: Option<matrix_sdk::ruma::OwnedEventId>,
+    loading_older: bool,
+    reached_start: bool,
+    stick_bottom: bool,
     generation: u64,
     watch: Option<JoinHandle<()>>,
     subscribing: Option<JoinHandle<()>>,
@@ -508,8 +512,14 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         }
     ));
     attention::rooms(&details, state.clone(), runtime.clone(), &status);
-    attention::completion(&conversation, &buffer, state.clone(), runtime.clone());
     editor::configure(&composer, &buffer, &send, &writing, &conversation);
+    attention::completion(
+        &conversation,
+        &composer,
+        &buffer,
+        state.clone(),
+        runtime.clone(),
+    );
     send.set_widget_name("send-message");
     compose_row.append(&send);
     conversation.append(&compose_row);
@@ -627,34 +637,83 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             }
         ));
     }
-    let loading_older = Rc::new(std::cell::Cell::new(false));
-    scroll.connect_edge_reached(glib::clone!(
+    let older = gtk::Button::builder()
+        .icon_name("go-up-symbolic")
+        .tooltip_text("Load older messages")
+        .build();
+    older.set_widget_name("history-backward");
+    older.set_sensitive(false);
+    older.add_css_class("flat");
+    let load_older = Rc::new(glib::clone!(
         #[strong]
         state,
         #[strong]
         runtime,
         #[strong]
         tx,
-        move |_, edge| {
-            if edge != gtk::PositionType::Top || loading_older.get() {
-                return;
-            }
-            if let Some(t) = state.borrow().timeline.clone() {
-                loading_older.set(true);
-                let mut tx = tx.clone();
-                let task = runtime.spawn(async move {
-                    if let Err(e) = t.paginate_backwards(30).await {
+        #[strong]
+        older,
+        move || {
+            let (timeline, generation) = {
+                let mut s = state.borrow_mut();
+                if s.loading_older || s.reached_start {
+                    return;
+                }
+                let Some(t) = s.timeline.clone() else {
+                    return;
+                };
+                s.loading_older = true;
+                s.stick_bottom = false;
+                (t, s.generation)
+            };
+            older.set_sensitive(false);
+            let mut tx = tx.clone();
+            let task = runtime.spawn(async move {
+                match backend::paginate_older(&timeline).await {
+                    Ok(reached) => reached,
+                    Err(e) => {
                         let _ = tx.send(Update::Status(e.to_string())).await;
+                        false
                     }
-                });
-                glib::spawn_future_local(glib::clone!(
-                    #[strong]
-                    loading_older,
-                    async move {
-                        let _ = task.await;
-                        loading_older.set(false);
+                }
+            });
+            glib::spawn_future_local(glib::clone!(
+                #[strong]
+                state,
+                #[strong]
+                older,
+                async move {
+                    let reached = task.await.unwrap_or(false);
+                    let mut s = state.borrow_mut();
+                    if s.generation == generation {
+                        s.loading_older = false;
+                        s.reached_start |= reached;
+                        older.set_sensitive(!s.reached_start && s.timeline.is_some());
                     }
-                ));
+                }
+            ));
+        }
+    ));
+    older.connect_clicked(glib::clone!(
+        #[strong]
+        load_older,
+        move |_| load_older()
+    ));
+    scroll.connect_edge_reached(glib::clone!(
+        #[strong]
+        load_older,
+        move |_, edge| {
+            if edge == gtk::PositionType::Top {
+                load_older();
+            }
+        }
+    ));
+    scroll.connect_edge_overshot(glib::clone!(
+        #[strong]
+        load_older,
+        move |_, edge| {
+            if edge == gtk::PositionType::Top {
+                load_older();
             }
         }
     ));
@@ -769,6 +828,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             ));
         }
     ));
+    room_header.insert_child_after(&older, Some(&heading));
     let newer = gtk::Button::builder()
         .icon_name("go-down-symbolic")
         .tooltip_text("Load later messages")
@@ -776,7 +836,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     newer.set_widget_name("history-forward");
     newer.set_sensitive(false);
     newer.add_css_class("flat");
-    room_header.insert_child_after(&newer, Some(&heading));
+    room_header.insert_child_after(&newer, Some(&older));
     newer.connect_clicked(glib::clone!(
         #[strong]
         state,
@@ -798,61 +858,81 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     latest.set_sensitive(false);
     latest.add_css_class("flat");
     room_header.insert_child_after(&latest, Some(&newer));
+    let clear_conversation = Rc::new(glib::clone!(
+        #[strong]
+        thread,
+        #[strong]
+        state,
+        #[strong]
+        buffer,
+        #[strong]
+        compose_row,
+        #[strong]
+        content_stack,
+        #[strong]
+        model,
+        #[strong]
+        heading,
+        #[strong]
+        room_avatar,
+        #[strong]
+        info,
+        #[strong]
+        inline,
+        #[strong]
+        latest,
+        #[strong]
+        older,
+        #[strong]
+        newer,
+        #[strong]
+        locked,
+        move |save_draft: bool| {
+            latest.set_sensitive(false);
+            older.set_sensitive(false);
+            newer.set_sensitive(false);
+            locked.set_revealed(false);
+            inline.cancel();
+            thread.close();
+            let mut s = state.borrow_mut();
+            if let Some((a, r)) = s.selected.take()
+                && save_draft
+            {
+                s.drafts.insert(
+                    (a, r.room_id().to_string()),
+                    buffer
+                        .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                        .to_string(),
+                );
+            }
+            if let Some(t) = s.watch.take() {
+                t.abort();
+            }
+            s.generation += 1;
+            s.timeline = None;
+            s.loading_older = false;
+            s.reached_start = false;
+            s.stick_bottom = false;
+            s.events.clear();
+            model.remove_all();
+            buffer.set_text("");
+            compose_row.set_visible(false);
+            if let Some(select) = &s.select_sidebar_room {
+                select(None);
+            }
+            content_stack.set_visible_child_name("welcome");
+            heading.set_text("YARM");
+            room_avatar.set_text(Some("YARM"));
+            room_avatar.set_custom_image(gtk::gdk::Paintable::NONE);
+            info.set_visible(false);
+        }
+    ));
     let chats = chats::Chats::new(
         workspace.clone(),
         glib::clone!(
             #[strong]
-            thread,
-            #[strong]
-            state,
-            #[strong]
-            buffer,
-            #[strong]
-            compose_row,
-            #[strong]
-            content_stack,
-            #[strong]
-            model,
-            #[strong]
-            heading,
-            #[strong]
-            info,
-            #[strong]
-            inline,
-            #[strong]
-            latest,
-            #[strong]
-            newer,
-            move || {
-                latest.set_sensitive(false);
-                newer.set_sensitive(false);
-                inline.cancel();
-                thread.close();
-                let mut s = state.borrow_mut();
-                if let Some((a, r)) = s.selected.take() {
-                    s.drafts.insert(
-                        (a, r.room_id().to_string()),
-                        buffer
-                            .text(&buffer.start_iter(), &buffer.end_iter(), true)
-                            .to_string(),
-                    );
-                }
-                if let Some(t) = s.watch.take() {
-                    t.abort();
-                }
-                s.generation += 1;
-                s.timeline = None;
-                s.events.clear();
-                model.remove_all();
-                buffer.set_text("");
-                compose_row.set_visible(false);
-                if let Some(select) = &s.select_sidebar_room {
-                    select(None);
-                }
-                content_stack.set_visible_child_name("welcome");
-                heading.set_text("YARM");
-                info.set_visible(false);
-            }
+            clear_conversation,
+            move || clear_conversation(true)
         ),
     );
     let open: search::Open = Rc::new(glib::clone!(
@@ -866,6 +946,8 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         runtime,
         #[strong]
         tx,
+        #[strong]
+        older,
         #[strong]
         latest,
         #[strong]
@@ -966,7 +1048,6 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                 protection,
                 room.topic().map(|t| format!("\n\n{t}")).unwrap_or_default()
             ));
-            placeholder.set_text(&format!("Message {title}…"));
             let mut s = state.borrow_mut();
             if let Some((a, r)) = s.selected.take() {
                 s.drafts.insert(
@@ -1003,10 +1084,14 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                 Some(backend::Focus::Event(id)) => Some(id.clone()),
                 _ => None,
             };
+            s.loading_older = false;
+            s.reached_start = false;
+            s.stick_bottom = target.is_none();
             s.generation += 1;
             s.timeline = None;
             send.set_sensitive(false);
             model.remove_all();
+            older.set_sensitive(false);
             newer.set_sensitive(matches!(target, Some(backend::Focus::Event(_))));
             latest.set_sensitive(true);
             if let Some(select) = &s.select_sidebar_room {
@@ -1097,16 +1182,22 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         #[weak]
         scroll,
         move |adj| {
-            let Ok(s) = state.try_borrow() else { return };
-            let Some((owner, room)) = &s.selected else {
+            let Ok(mut s) = state.try_borrow_mut() else {
                 return;
             };
             if s.timeline.is_none() || !scroll.is_mapped() {
                 return;
             }
+            let at_bottom = adj.upper() - adj.page_size() - adj.value() <= 24.;
+            if s.view_focus.is_none() && !s.loading_older {
+                s.stick_bottom = at_bottom;
+            }
+            let Some((owner, room)) = &s.selected else {
+                return;
+            };
             let id = room.room_id().as_str();
             let mut anchor = None;
-            if s.view_focus.is_some() || adj.upper() - adj.page_size() - adj.value() > 24. {
+            if s.view_focus.is_some() || !at_bottom {
                 let mut picked =
                     scroll.pick(f64::from(scroll.width()) * 0.5, 4., gtk::PickFlags::DEFAULT);
                 while let Some(w) = picked {
@@ -1148,6 +1239,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                 if state.borrow().view_focus.is_some() {
                     open(room, None);
                 } else if let Some(last) = model.n_items().checked_sub(1) {
+                    state.borrow_mut().stick_bottom = true;
                     list.scroll_to(last, gtk::ListScrollFlags::NONE, None);
                     adjustment.set_value((adjustment.upper() - adjustment.page_size()).max(0.));
                 }
@@ -1214,6 +1306,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     ));
     chats.install_shortcuts(&window);
     let jump = gtk::gio::SimpleAction::new("jump-to-reply", Some(glib::VariantTy::STRING));
+    let jump_seq = Rc::new(std::cell::Cell::new(0u64));
     jump.connect_activate(glib::clone!(
         #[strong]
         state,
@@ -1223,6 +1316,8 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         thread,
         #[strong]
         open,
+        #[strong]
+        jump_seq,
         move |_, target| {
             let Some(id) = target
                 .and_then(|v| v.str())
@@ -1246,10 +1341,15 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     gtk::ListScrollFlags::FOCUS | gtk::ListScrollFlags::SELECT,
                     None,
                 );
+                let seq = jump_seq.get().wrapping_add(1);
+                jump_seq.set(seq);
                 list.add_css_class("reply-destination");
                 let list = list.clone();
+                let jump_seq = jump_seq.clone();
                 glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
-                    list.remove_css_class("reply-destination")
+                    if jump_seq.get() == seq {
+                        list.remove_css_class("reply-destination");
+                    }
                 });
             } else {
                 open(room, Some(backend::Focus::Event(id)));
@@ -1290,6 +1390,8 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     task.abort();
                 }
                 s.timeline = None;
+                s.loading_older = false;
+                s.reached_start = false;
                 s.events.clear();
                 model.remove_all();
             }
@@ -1598,34 +1700,23 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     if paused {
                         s.rooms.remove(&name);
                         s.sliding.remove(&name);
-                        if s.selected.as_ref().is_some_and(|(a, _)| a == &name) {
-                            if let Some((a, r)) = s.selected.take() {
-                                s.drafts.insert(
-                                    (a, r.room_id().to_string()),
-                                    buffer
-                                        .text(&buffer.start_iter(), &buffer.end_iter(), true)
-                                        .to_string(),
-                                );
-                            }
-                            if let Some(select) = &s.select_sidebar_room {
-                                select(None);
-                            }
-                            s.generation += 1;
-                            if let Some(t) = s.watch.take() {
-                                t.abort();
-                            }
-                            s.timeline = None;
-                            s.events.clear();
-                            model.remove_all();
-                            buffer.set_text("");
-                        }
+                        s.offline.remove(&name);
+                        s.indexing.remove(&name);
                     }
                     drop(s);
-                    (sidebar.refresh)();
-                    refresh_accounts();
                     if paused {
                         chats.remove_account(&name);
+                        if state
+                            .borrow()
+                            .selected
+                            .as_ref()
+                            .is_some_and(|(a, _)| a == &name)
+                        {
+                            clear_conversation(true);
+                        }
                     }
+                    (sidebar.refresh)();
+                    refresh_accounts();
                     status.set_text(if paused {
                         "Account paused"
                     } else {
@@ -1634,17 +1725,18 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                 }
                 Update::Removed(name) => {
                     workspace.forget(&name);
+                    thread.forget(&name);
+                    avatars.forget(&name);
+                    dismiss_search();
+                    chats.remove_account(&name);
                     if state
                         .borrow()
                         .selected
                         .as_ref()
                         .is_some_and(|(a, _)| a == &name)
                     {
-                        thread.close();
+                        clear_conversation(false);
                     }
-                    thread.forget(&name);
-                    avatars.forget(&name);
-                    dismiss_search();
                     let mut s = state.borrow_mut();
                     if let Some((_, Some(task))) = s.accounts.remove(&name) {
                         task.abort();
@@ -1653,26 +1745,12 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     s.rooms.remove(&name);
                     s.activity.remove(&name);
                     s.offline.remove(&name);
+                    s.indexing.remove(&name);
                     s.silenced.remove(&name);
                     s.groups.retain(|(a, _), _| a != &name);
                     s.recent.retain(|(a, _)| a != &name);
                     s.drafts.retain(|(a, _), _| a != &name);
-                    if s.selected.as_ref().is_some_and(|(a, _)| a == &name) {
-                        s.generation += 1;
-                        if let Some(w) = s.watch.take() {
-                            w.abort();
-                        }
-                        s.selected = None;
-                        if let Some(select) = &s.select_sidebar_room {
-                            select(None);
-                        }
-                        s.timeline = None;
-                        s.events.clear();
-                        buffer.set_text("");
-                        model.remove_all();
-                    }
                     drop(s);
-                    chats.remove_account(&name);
                     (sidebar.forget)(&name);
                     refresh_accounts();
                     (sidebar.refresh)();
@@ -1681,11 +1759,24 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     if empty {
                         welcome.set_description(Some("Add a Matrix account to get started."));
                     }
-                    if state.borrow().selected.is_none() {
-                        content_stack.set_visible_child_name("welcome");
-                        compose_row.set_visible(false);
-                    }
                     status.set_text("Signed out");
+                }
+                Update::Indexing(account, active) => {
+                    let mut s = state.borrow_mut();
+                    if active && s.accounts.contains_key(&account) {
+                        s.indexing.insert(account);
+                    } else {
+                        s.indexing.remove(&account);
+                    }
+                }
+                Update::TimelineStart(g, reached) => {
+                    let mut s = state.borrow_mut();
+                    if s.generation == g {
+                        s.reached_start |= reached;
+                        older.set_sensitive(
+                            !s.reached_start && !s.loading_older && s.timeline.is_some(),
+                        );
+                    }
                 }
                 Update::Connectivity(account, online) => {
                     let mut s = state.borrow_mut();
@@ -1739,8 +1830,15 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         adjustment.upper() - adjustment.page_size() - adjustment.value() < 24.;
                     let changed_last = s.events.last().map(|i| i.unique_id())
                         != lines.last().map(|i| i.unique_id());
-                    let at_live_end =
-                        s.view_focus.is_none() && (stick || first || follow_live.is_active());
+                    let prepended = s.events.first().and_then(|old_first| {
+                        let id = old_first.unique_id();
+                        lines
+                            .iter()
+                            .position(|item| item.unique_id() == id)
+                            .filter(|&pos| pos > 0)
+                    });
+                    let at_live_end = s.view_focus.is_none()
+                        && (s.stick_bottom || stick || first || follow_live.is_active());
                     if at_live_end
                         && !s.hold_unread
                         && changed_last
@@ -1755,11 +1853,17 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         });
                     }
                     s.timeline = Some(t);
-                    let focus = s.focus_event.take();
+                    older.set_sensitive(!s.reached_start && !s.loading_older);
+                    let focus = if lines.is_empty() && s.view_focus.is_none() {
+                        None
+                    } else {
+                        s.focus_event.take()
+                    };
                     if let Some((_, room)) = &s.selected {
                         timeline_view::update(&model, &s.events, &lines, room, s.timeline.as_ref());
                     }
                     if let Some(id) = focus {
+                        s.stick_bottom = false;
                         if let Some(index) = lines.iter().position(|item| {
                             item.as_event().and_then(|e| e.event_id()) == Some(&id)
                         }) {
@@ -1794,13 +1898,17 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         } else if s.view_focus.is_some() {
                             status.set_text("The requested event is unavailable");
                         } else if !lines.is_empty() {
+                            s.stick_bottom = true;
                             list.scroll_to(
                                 lines.len() as u32 - 1,
                                 gtk::ListScrollFlags::NONE,
                                 None,
                             );
                         }
-                    } else if at_live_end && changed_last && !lines.is_empty() {
+                    } else if at_live_end
+                        && !lines.is_empty()
+                        && (changed_last || (s.stick_bottom && prepended.is_some()))
+                    {
                         list.scroll_to(lines.len() as u32 - 1, gtk::ListScrollFlags::NONE, None);
                         let frames = std::cell::Cell::new(0);
                         list.add_tick_callback(glib::clone!(
@@ -1809,7 +1917,8 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                             #[strong]
                             state,
                             move |_, _| {
-                                if state.borrow().generation == g {
+                                let s = state.borrow();
+                                if s.generation == g && (s.stick_bottom || changed_last) {
                                     adjustment.set_value(
                                         (adjustment.upper() - adjustment.page_size()).max(0.),
                                     );
@@ -1822,6 +1931,15 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                                 glib::ControlFlow::Break
                             }
                         ));
+                    } else if let Some(shift) = prepended
+                        && !s.stick_bottom
+                        && adjustment.value() < 24.
+                    {
+                        list.scroll_to(
+                            shift.saturating_sub(1) as u32,
+                            gtk::ListScrollFlags::NONE,
+                            None,
+                        );
                     }
                     if let Some((_, room)) = &s.selected {
                         thread.prepare(room, &lines);

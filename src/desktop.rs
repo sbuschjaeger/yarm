@@ -26,24 +26,11 @@ fn remember(key: &str, active: bool) -> std::io::Result<()> {
     }
 }
 
-fn install_tray(window: &gtk::ApplicationWindow) {
-    let Some(header) = window.titlebar().and_downcast::<gtk::HeaderBar>() else {
-        return;
-    };
-    let button = gtk::Button::from_icon_name("go-bottom-symbolic");
-    button.set_tooltip_text(Some("Minimize to tray"));
-    button.set_visible(false);
-    header.pack_end(&button);
-    let Ok(helper) = gio::Subprocess::newv(
-        &[
-            "/usr/bin/python3".as_ref(),
-            "-c".as_ref(),
-            include_str!("../data/tray.py").as_ref(),
-        ],
-        gio::SubprocessFlags::STDIN_PIPE | gio::SubprocessFlags::STDOUT_PIPE,
-    ) else {
-        return;
-    };
+fn connect_tray(
+    window: &gtk::ApplicationWindow,
+    button: &gtk::Button,
+    stream: gio::DataInputStream,
+) {
     let app = window.application().unwrap();
     let hold = Rc::new(RefCell::new(None));
     button.connect_clicked(glib::clone!(
@@ -65,36 +52,61 @@ fn install_tray(window: &gtk::ApplicationWindow) {
             hold.borrow_mut().take();
         }
     ));
-    let stream = gio::DataInputStream::new(&helper.stdout_pipe().unwrap());
-    app.connect_shutdown(move |_| helper.force_exit());
-    glib::spawn_future_local(glib::clone!(
-        #[weak]
-        window,
-        #[weak]
-        app,
-        async move {
-            while let Ok(Some(line)) = stream.read_line_utf8_future(glib::Priority::DEFAULT).await {
-                match line.as_str() {
-                    "ready" => button.set_visible(true),
-                    "open" => window.present(),
-                    "quit" => {
-                        app.quit();
-                        return;
-                    }
-                    _ => {
-                        button.set_visible(false);
-                        if hold.borrow().is_some() {
-                            window.present();
-                        }
-                    }
+    let window = window.downgrade();
+    let app = app.downgrade();
+    let button = button.downgrade();
+    glib::spawn_future_local(async move {
+        while let Ok(Some(line)) = stream.read_line_utf8_future(glib::Priority::DEFAULT).await {
+            let (Some(window), Some(app), Some(button)) =
+                (window.upgrade(), app.upgrade(), button.upgrade())
+            else {
+                return;
+            };
+            match line.as_str() {
+                "ready" => button.set_visible(true),
+                "open" => {
+                    window.unminimize();
+                    window.present();
                 }
-            }
-            button.set_visible(false);
-            if hold.borrow().is_some() {
-                window.present();
+                "quit" => {
+                    app.quit();
+                    return;
+                }
+                // Screen locks and shell reloads drop StatusNotifierWatcher temporarily;
+                // keep a hidden window in the background until the user opens it again.
+                _ => button.set_visible(false),
             }
         }
-    ));
+        if let Some(button) = button.upgrade() {
+            button.set_visible(false);
+        }
+    });
+}
+
+fn install_tray(window: &gtk::ApplicationWindow) {
+    let Some(header) = window.titlebar().and_downcast::<gtk::HeaderBar>() else {
+        return;
+    };
+    let button = gtk::Button::from_icon_name("go-bottom-symbolic");
+    button.set_tooltip_text(Some("Minimize to tray"));
+    button.set_visible(false);
+    header.pack_end(&button);
+    let Ok(helper) = gio::Subprocess::newv(
+        &[
+            "/usr/bin/python3".as_ref(),
+            "-c".as_ref(),
+            include_str!("../data/tray.py").as_ref(),
+        ],
+        gio::SubprocessFlags::STDIN_PIPE | gio::SubprocessFlags::STDOUT_PIPE,
+    ) else {
+        return;
+    };
+    let app = window.application().unwrap();
+    let stream = gio::DataInputStream::new(&helper.stdout_pipe().unwrap());
+    let helper_on_destroy = helper.clone();
+    window.connect_destroy(move |_| helper_on_destroy.force_exit());
+    app.connect_shutdown(move |_| helper.force_exit());
+    connect_tray(window, &button, stream);
 }
 
 pub(super) type Notify = Rc<dyn Fn(String, OwnedRoomId, OwnedEventId, Option<String>)>;
@@ -369,4 +381,211 @@ pub(super) fn install(
             app.send_notification(Some(&id), &note);
         }
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[track_caller]
+    fn wait_until(mut ready: impl FnMut() -> bool) -> Result<(), crate::backend::Failure> {
+        let context = glib::MainContext::default();
+        let start = Instant::now();
+        while !ready() {
+            while context.pending() {
+                context.iteration(false);
+            }
+            if start.elapsed() > Duration::from_secs(15) {
+                return Err(format!(
+                    "Timed out waiting for tray state at {}",
+                    std::panic::Location::caller()
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Ok(())
+    }
+
+    fn find_tray_button(root: &gtk::Widget) -> Option<gtk::Button> {
+        if let Some(button) = root.downcast_ref::<gtk::Button>()
+            && button.tooltip_text().as_deref() == Some("Minimize to tray")
+        {
+            return Some(button.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = find_tray_button(&widget) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    #[test]
+    #[ignore = "requires a graphical session and private D-Bus"]
+    fn tray_disconnect_keeps_hidden_window_hidden() -> Result<(), crate::backend::Failure> {
+        gtk::init()?;
+        let app = gtk::Application::builder()
+            .application_id("org.example.MatrixNativeDev.TrayTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE)?;
+        let bus = app.dbus_connection().ok_or("No test session bus")?;
+        let interface = gio::DBusNodeInfo::for_xml(
+            r#"<node><interface name="org.kde.StatusNotifierWatcher">
+                <method name="RegisterStatusNotifierItem">
+                    <arg type="s" direction="in" name="service"/>
+                </method>
+                <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
+                <property name="ProtocolVersion" type="i" access="read"/>
+                <signal name="StatusNotifierHostRegistered"/>
+            </interface></node>"#,
+        )?
+        .lookup_interface("org.kde.StatusNotifierWatcher")
+        .unwrap();
+        let registered: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let seen = registered.clone();
+        let registration = bus
+            .register_object("/StatusNotifierWatcher", &interface)
+            .method_call(move |_, sender, _, _, method, params, reply| {
+                if method == "RegisterStatusNotifierItem"
+                    && let Some(sender) = sender
+                    && let Some((path,)) = params.get::<(String,)>()
+                {
+                    seen.borrow_mut().push((sender.to_string(), path));
+                }
+                reply.return_value(None);
+            })
+            .property(|_, _, _, _, property| match property {
+                "IsStatusNotifierHostRegistered" => true.to_variant(),
+                "ProtocolVersion" => 0i32.to_variant(),
+                _ => false.to_variant(),
+            })
+            .build()?;
+
+        let own_watcher = || -> Result<gio::OwnerId, crate::backend::Failure> {
+            let acquired = Rc::new(Cell::new(false));
+            let ready = acquired.clone();
+            let owner = gio::bus_own_name_on_connection(
+                &bus,
+                "org.kde.StatusNotifierWatcher",
+                gio::BusNameOwnerFlags::NONE,
+                move |_, _| ready.set(true),
+                |_, _| {},
+            );
+            wait_until(|| acquired.get())?;
+            Ok(owner)
+        };
+
+        let owner = own_watcher()?;
+        let window = gtk::ApplicationWindow::new(&app);
+        let header = gtk::HeaderBar::new();
+        window.set_titlebar(Some(&header));
+        install_tray(&window);
+        window.present();
+
+        let button = find_tray_button(header.upcast_ref()).ok_or("Missing tray button")?;
+        let button_visible = || button.property::<bool>("visible");
+        wait_until(|| button_visible() && !registered.borrow().is_empty())?;
+
+        // Minimize to tray and simulate screen lock dropping StatusNotifierWatcher.
+        button.emit_clicked();
+        wait_until(|| !window.is_visible())?;
+        let before = registered.borrow().len();
+        gio::bus_unown_name(owner);
+        wait_until(|| !button_visible())?;
+        let settle = Instant::now();
+        wait_until(|| settle.elapsed() >= Duration::from_millis(250))?;
+        assert!(
+            !window.is_visible(),
+            "Window reappeared after tray watcher disconnected"
+        );
+
+        // Simulate screen unlock restoring StatusNotifierWatcher.
+        let owner = own_watcher()?;
+        wait_until(|| button_visible() && registered.borrow().len() > before)?;
+        assert!(
+            !window.is_visible(),
+            "Window reappeared after tray watcher reconnected"
+        );
+
+        // Reopen explicitly through the tray menu's "Open YARM" item.
+        let (destination, item_path) = registered.borrow().last().cloned().unwrap();
+        let (menu_val,): (glib::Variant,) = bus
+            .call_sync(
+                Some(&destination),
+                &item_path,
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                Some(&("org.kde.StatusNotifierItem", "Menu").to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                5000,
+                gio::Cancellable::NONE,
+            )?
+            .get()
+            .ok_or("Missing Menu property")?;
+        let menu_path = menu_val
+            .get::<glib::variant::ObjectPath>()
+            .ok_or("Menu property was not an object path")?;
+        let layout = bus.call_sync(
+            Some(&destination),
+            menu_path.as_str(),
+            "com.canonical.dbusmenu",
+            "GetLayout",
+            Some(&(0i32, -1i32, vec!["label"]).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            5000,
+            gio::Cancellable::NONE,
+        )?;
+        let root_item = layout.child_value(1);
+        let children = root_item.child_value(2);
+        let mut open_id = None;
+        for index in 0..children.n_children() {
+            let entry = children.child_value(index).get::<glib::Variant>().unwrap();
+            let id = entry.child_value(0).get::<i32>().unwrap();
+            let props = glib::VariantDict::new(Some(&entry.child_value(1)));
+            if props.lookup::<String>("label").ok().flatten().as_deref() == Some("Open YARM") {
+                open_id = Some(id);
+                break;
+            }
+        }
+        let open_id = open_id.ok_or("Open YARM menu item missing after reconnect")?;
+        bus.call_sync(
+            Some(&destination),
+            menu_path.as_str(),
+            "com.canonical.dbusmenu",
+            "Event",
+            Some(&(open_id, "clicked", 0i32.to_variant(), 0u32).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            5000,
+            gio::Cancellable::NONE,
+        )?;
+        wait_until(|| window.is_visible())?;
+
+        // Closing the helper stream (EOF) while minimized also leaves the window hidden.
+        let eof_window = gtk::ApplicationWindow::new(&app);
+        let eof_button = gtk::Button::new();
+        eof_button.set_visible(true);
+        eof_window.set_child(Some(&eof_button));
+        let eof_stream = gio::DataInputStream::new(&gio::MemoryInputStream::from_bytes(
+            &glib::Bytes::from_static(b"ready\n"),
+        ));
+        connect_tray(&eof_window, &eof_button, eof_stream);
+        eof_window.present();
+        eof_button.emit_clicked();
+        wait_until(|| !eof_window.is_visible() && !eof_button.property::<bool>("visible"))?;
+        assert!(!eof_window.is_visible());
+
+        eof_window.destroy();
+        window.destroy();
+        gio::bus_unown_name(owner);
+        bus.unregister_object(registration)?;
+        Ok(())
+    }
 }

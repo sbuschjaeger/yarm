@@ -132,8 +132,16 @@ fn client_builder() -> matrix_sdk::ClientBuilder {
         .with_threading_support(matrix_sdk::ThreadingSupport::Enabled {
             with_subscriptions: false,
         })
+        .with_enable_automatic_back_pagination(true)
         .request_config(matrix_sdk::config::RequestConfig::short_retry())
         .handle_refresh_tokens()
+}
+
+fn configure_event_cache(client: &Client) {
+    if let Some(cache) = client.event_cache() {
+        cache.config_mut().max_concurrent_back_paginations =
+            std::num::NonZeroUsize::new(2).unwrap();
+    }
 }
 
 async fn open(server: &str, path: &Path, key: &str, resolved: bool) -> Result<Client, Failure> {
@@ -143,7 +151,7 @@ async fn open(server: &str, path: &Path, key: &str, resolved: bool) -> Result<Cl
     } else {
         builder.server_name_or_homeserver_url(server)
     };
-    Ok(builder
+    let client = builder
         .search_index_store(
             matrix_sdk::search_index::SearchIndexStoreKind::EncryptedDirectory(
                 path.join("search"),
@@ -152,7 +160,9 @@ async fn open(server: &str, path: &Path, key: &str, resolved: bool) -> Result<Cl
         )
         .sqlite_store(path, Some(key))
         .build()
-        .await?)
+        .await?;
+    configure_event_cache(&client);
+    Ok(client)
 }
 
 #[derive(Clone)]
@@ -229,10 +239,12 @@ pub async fn login(
         let client = if persist {
             open(&server, &path, &key, false).await?
         } else {
-            client_builder()
+            let client = client_builder()
                 .server_name_or_homeserver_url(&server)
                 .build()
-                .await?
+                .await?;
+            configure_event_cache(&client);
+            client
         };
         let authenticate = async {
             if browser && client.oauth().server_metadata().await.is_ok() {
@@ -290,7 +302,7 @@ pub async fn login(
         })
         .await?;
         if let Err(e) = saved {
-            client.logout().await?;
+            let _ = client.logout().await;
             return Err(e);
         }
         callbacks(&client, id)?;
@@ -301,7 +313,7 @@ pub async fn login(
     }
     .await;
     if persist && result.is_err() {
-        fs::remove_dir_all(path)?;
+        let _ = fs::remove_dir_all(path);
     }
     result
 }
@@ -748,6 +760,20 @@ mod tests {
             Ok(())
         }
         indexed(&first, "roundtrip", &event, true).await?;
+        indexed(
+            &first,
+            &crate::search::tantivy_query("encryp: roundtr").unwrap(),
+            &event,
+            true,
+        )
+        .await?;
+        indexed(
+            &first,
+            &crate::search::tantivy_query("roundtr missingword").unwrap(),
+            &event,
+            false,
+        )
+        .await?;
         let local = room.timeline().await?;
         use matrix_sdk::{
             room::edit::EditedContent,

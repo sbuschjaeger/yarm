@@ -242,16 +242,20 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         sync_start.elapsed().as_secs_f64() * 1000.
     );
     if env::var_os("MATRIX_TEST_HISTORY").is_some() {
+        let older = get("history-backward").downcast::<gtk::Button>().unwrap();
         let newer = get("history-forward").downcast::<gtk::Button>().unwrap();
         let history = get("timeline")
             .downcast::<gtk::ListView>()
             .unwrap()
             .model()
             .unwrap();
-        wait(|| newer.is_sensitive() && history.n_items() > 0)?;
+        wait(|| older.is_sensitive() && newer.is_sensitive() && history.n_items() > 0)?;
         let before = history.n_items();
         newer.emit_clicked();
         wait(|| history.n_items() > before)?;
+        let before_older = history.n_items();
+        older.emit_clicked();
+        wait(|| history.n_items() > before_older || !older.is_sensitive())?;
     }
     let switch = Instant::now();
     rooms.emit_by_name::<()>("activate", &[&row_for("@probe:localhost").unwrap()]);
@@ -964,6 +968,19 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         snapshot(path)?;
     }
     entry.set_text("superseded");
+    entry.set_text("feasib");
+    let start = Instant::now();
+    wait(|| results.model().unwrap().n_items() > 0)?;
+    eprintln!(
+        "Prefix message search including debounce {:.1} ms",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    entry.set_text(if env::var_os("MATRIX_TEST_HISTORY").is_some() {
+        "feasibility: review"
+    } else {
+        "feasibility: ()"
+    });
+    wait(|| results.model().unwrap().n_items() > 0)?;
     entry.set_text("feasibility");
     let start = Instant::now();
     wait(|| results.model().unwrap().n_items() > 0)?;
@@ -1031,12 +1048,26 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         .downcast::<gtk::Button>()
         .unwrap()
         .emit_clicked();
+    fn thread_button(w: &gtk::Widget) -> Option<gtk::Button> {
+        if let Some(b) = w.downcast_ref::<gtk::Button>()
+            && b.is_visible()
+            && b.has_css_class("thread-link")
+            && b.action_name().as_deref() == Some("win.open-thread")
+        {
+            return Some(b.clone());
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            if let Some(b) = thread_button(&c) {
+                return Some(b);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+    wait(|| thread_button(messages.upcast_ref()).is_some())?;
     let reopen = Instant::now();
-    gtk::prelude::WidgetExt::activate_action(
-        &win,
-        "win.open-thread",
-        Some(&env::var("MATRIX_TEST_EVENT")?.to_variant()),
-    )?;
+    thread_button(messages.upcast_ref()).unwrap().emit_clicked();
     wait(|| replies.model().unwrap().n_items() > 1 && get("thread-send").is_sensitive())?;
     eprintln!(
         "Thread reopen to cached replies {:.1} ms",
@@ -1795,6 +1826,30 @@ fn conversation_flows(
     buf.set_text("@pro");
     buf.place_cursor(&buf.end_iter());
     wait(|| widget(win.upcast_ref(), "mention-choice").is_some())?;
+    let completed = editor
+        .observe_controllers()
+        .iter::<glib::Object>()
+        .filter_map(Result::ok)
+        .filter_map(|c| c.downcast::<gtk::EventControllerKey>().ok())
+        .any(|c| {
+            c.emit_by_name::<bool>(
+                "key-pressed",
+                &[&gtk::gdk::Key::Tab, &0u32, &gtk::gdk::ModifierType::empty()],
+            )
+        });
+    assert!(completed);
+    let mention_tab = buf.text(&buf.start_iter(), &buf.end_iter(), false);
+    assert!(
+        attention::message(&mention_tab)
+            .mentions
+            .unwrap()
+            .user_ids
+            .iter()
+            .any(|id| id.as_str() == probe)
+    );
+    buf.set_text("@pro");
+    buf.place_cursor(&buf.end_iter());
+    wait(|| widget(win.upcast_ref(), "mention-choice").is_some())?;
     get("mention-choice")
         .downcast::<gtk::Button>()
         .unwrap()
@@ -1861,10 +1916,14 @@ fn conversation_flows(
         .unwrap()
         .emit_clicked();
     fn has_excerpt(w: &gtk::Widget) -> bool {
-        if let Some(l) = w.downcast_ref::<gtk::Label>()
-            && l.text().contains("↳")
-            && l.text().contains("Meeting notes")
-            && l.text().contains("I read the notes")
+        if w.widget_name() == "reply-quote"
+            && w.is_visible()
+            && w.first_child()
+                .and_downcast::<gtk::Label>()
+                .is_some_and(|l| l.text().contains("↳") && l.text().contains("Meeting notes"))
+            && w.next_sibling()
+                .and_downcast::<gtk::Label>()
+                .is_some_and(|l| l.text().contains("I read the notes"))
         {
             return true;
         }
@@ -1895,6 +1954,7 @@ fn conversation_flows(
         None
     }
     let original = original_button(&timeline).expect("direct chat reply navigation");
+    assert_eq!(original.widget_name(), "reply-quote");
     let target = original.action_target_value().unwrap();
     original.emit_clicked();
     wait(|| list.model().unwrap().is_selected(last))?;
@@ -1921,10 +1981,10 @@ fn conversation_flows(
     assert!(
         heading
             .first_child()
-            .unwrap()
-            .next_sibling()
-            .unwrap()
-            .is::<gtk::Label>()
+            .and_then(|card| card.first_child())
+            .and_then(|icon| icon.next_sibling())
+            .and_then(|content| content.last_child())
+            .is_some_and(|body| body.is::<gtk::Label>())
     );
     read.popup();
     wait(|| {

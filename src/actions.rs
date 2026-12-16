@@ -70,25 +70,76 @@ pub async fn save_file(
         .map_err(|(_, e)| e)?;
     Ok(())
 }
-pub fn sender_name(event: &EventTimelineItem) -> &str {
-    if let matrix_sdk_ui::timeline::TimelineDetails::Ready(profile) = event.sender_profile()
+pub fn profile_name<'a>(
+    sender: &'a matrix_sdk::ruma::UserId,
+    profile: &'a matrix_sdk_ui::timeline::TimelineDetails<matrix_sdk_ui::timeline::Profile>,
+) -> &'a str {
+    if let matrix_sdk_ui::timeline::TimelineDetails::Ready(profile) = profile
         && !profile.display_name_ambiguous
         && let Some(name) = profile.display_name.as_deref()
     {
         return name;
     }
-    event.sender().as_str()
+    sender.as_str()
 }
-pub fn render(
-    room_id: &matrix_sdk::ruma::RoomId,
-    event: &EventTimelineItem,
-    continuation: bool,
-) -> String {
+pub fn sender_name(event: &EventTimelineItem) -> &str {
+    profile_name(event.sender(), event.sender_profile())
+}
+pub fn event_time(event: &EventTimelineItem) -> String {
     let seconds = u64::from(event.timestamp().get()) / 1000;
-    let time = glib::DateTime::from_unix_local(seconds as i64)
+    glib::DateTime::from_unix_local(seconds as i64)
         .and_then(|v| v.format("%H:%M"))
         .map(|v| v.to_string())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+pub fn event_meta_suffix(event: &EventTimelineItem) -> String {
+    let edited = if event.content().as_message().is_some_and(|m| m.is_edited()) {
+        " · edited"
+    } else {
+        ""
+    };
+    use matrix_sdk_ui::timeline::EventSendState;
+    let delivery = match event.send_state() {
+        Some(EventSendState::NotSentYet { .. }) => " · queued",
+        Some(EventSendState::SendingFailed { .. }) => " · send failed",
+        Some(EventSendState::Sent { .. }) => " · sent",
+        _ => "",
+    };
+    format!("{edited}{delivery}")
+}
+pub fn reply_markup(event: &EventTimelineItem) -> Option<String> {
+    let reply = event.content().in_reply_to()?;
+    let markup = match &reply.event {
+        matrix_sdk_ui::timeline::TimelineDetails::Ready(parent) => {
+            let author =
+                glib::markup_escape_text(profile_name(&parent.sender, &parent.sender_profile));
+            let excerpt = parent
+                .content
+                .as_message()
+                .map(|m| m.body().chars().take(121).collect::<String>())
+                .unwrap_or_default();
+            let short: String = excerpt.chars().take(120).collect();
+            let short = short.split_whitespace().collect::<Vec<_>>().join(" ");
+            if short.is_empty() {
+                format!("↳ <b>{author}</b>")
+            } else {
+                let ellipsis = if excerpt.chars().count() > 120 {
+                    "…"
+                } else {
+                    ""
+                };
+                format!(
+                    "↳ <b>{author}</b> · {}{ellipsis}",
+                    glib::markup_escape_text(&short)
+                )
+            }
+        }
+        _ => "↳ Reply".to_owned(),
+    };
+    Some(markup)
+}
+pub fn render_body(event: &EventTimelineItem, continuation: bool) -> String {
+    let time = event_time(event);
     use matrix_sdk_ui::timeline::{MembershipChange, TimelineItemContent};
     let activity = match event.content() {
         TimelineItemContent::OtherState(state) => Some(
@@ -119,7 +170,7 @@ pub fn render(
     };
     if let Some(activity) = activity {
         return format!(
-            "<small>{} {}   {}</small>",
+            "<small>{} {} · {}</small>",
             glib::markup_escape_text(sender_name(event)),
             glib::markup_escape_text(&activity),
             time
@@ -151,69 +202,14 @@ pub fn render(
     let body = formatted
         .filter(|f| f.body.len() < 65536)
         .map(|f| crate::formatting::markup(&f.body))
-        .unwrap_or_else(|| crate::formatting::plain(body));
-    let edited = if event.content().as_message().is_some_and(|m| m.is_edited()) {
-        " · edited"
-    } else {
-        ""
-    };
-    use matrix_sdk_ui::timeline::EventSendState;
-    let delivery = match event.send_state() {
-        Some(EventSendState::NotSentYet { .. }) => " · queued",
-        Some(EventSendState::SendingFailed { .. }) => " · send failed",
-        Some(EventSendState::Sent { .. }) => " · sent",
-        _ => "",
-    };
-    let body = if let Some(reply) = event.content().in_reply_to() {
-        let context = match reply.event {
-            matrix_sdk_ui::timeline::TimelineDetails::Ready(parent) => {
-                let excerpt = parent
-                    .content
-                    .as_message()
-                    .map(|m| m.body().chars().take(121).collect::<String>())
-                    .unwrap_or_default();
-                let short: String = excerpt.chars().take(120).collect();
-                let short = short.split_whitespace().collect::<Vec<_>>().join(" ");
-                if short.is_empty() {
-                    parent.sender.to_string()
-                } else {
-                    format!(
-                        "{} · {short}{}",
-                        parent.sender,
-                        if excerpt.chars().count() > 120 {
-                            "…"
-                        } else {
-                            ""
-                        }
-                    )
-                }
-            }
-            _ => "Reply".to_owned(),
-        };
-        format!(
-            "<small><a href=\"{}\">↳ {}</a></small>\n{body}",
-            glib::markup_escape_text(&room_id.matrix_to_event_uri(reply.event_id).to_string()),
-            glib::markup_escape_text(&context)
-        )
-    } else {
-        body
-    };
+        .unwrap_or_else(|| crate::formatting::plain(body.trim_end()));
     if continuation {
-        return format!("{body}<small>{edited}{delivery}</small>");
+        let suffix = event_meta_suffix(event);
+        if !suffix.is_empty() {
+            return format!("{body}<span alpha=\"60%\"><small>{suffix}</small></span>");
+        }
     }
-    let name = glib::markup_escape_text(sender_name(event));
-    let style = adw::StyleManager::default();
-    let name = if style.is_high_contrast() {
-        name.to_string()
-    } else {
-        let color = if style.is_dark() {
-            "#b8dcff"
-        } else {
-            "#174675"
-        };
-        format!("<span foreground=\"{color}\">{name}</span>")
-    };
-    format!("<b>{name}</b>   <small>{time}{edited}{delivery}</small>\n{body}")
+    body
 }
 
 #[derive(Clone)]

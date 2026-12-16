@@ -1,5 +1,5 @@
 use futures_channel::mpsc::Sender;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use matrix_sdk::{Client, Room, config::SyncSettings, ruma::OwnedEventId};
 use matrix_sdk_ui::timeline::{RoomExt, Timeline};
 use std::{error::Error, sync::Arc, time::Duration};
@@ -7,6 +7,7 @@ use std::{error::Error, sync::Arc, time::Duration};
 pub type Failure = Box<dyn Error + Send + Sync>;
 pub enum Update {
     Connectivity(String, bool),
+    Indexing(String, bool),
     ReadBoundary(u64, Option<OwnedEventId>, u64),
     Account {
         account: crate::session::Account,
@@ -32,8 +33,37 @@ pub enum Update {
         Arc<Timeline>,
         Vec<Arc<matrix_sdk_ui::timeline::TimelineItem>>,
     ),
+    TimelineStart(u64, bool),
     TimelineError(u64, String),
     Status(String),
+}
+
+struct BackfillGuard(Option<tokio::task::JoinHandle<()>>);
+impl BackfillGuard {
+    fn start(&mut self, client: &Client, account: &str, output: &Sender<Update>) {
+        if self.0.is_some() {
+            return;
+        }
+        let Some(event_cache) = client.event_cache().cloned() else {
+            return;
+        };
+        let account = account.to_owned();
+        let mut output = output.clone();
+        self.0 = Some(tokio::spawn(async move {
+            let _ = output.send(Update::Indexing(account.clone(), true)).await;
+            event_cache
+                .run_search_backfill(matrix_sdk::event_cache::SearchBackfillStrategy::Foreground)
+                .await;
+            let _ = output.send(Update::Indexing(account, false)).await;
+        }));
+    }
+}
+impl Drop for BackfillGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
 }
 
 pub async fn attach_notifications(client: Client, output: Sender<Update>) {
@@ -104,6 +134,7 @@ fn activity_times(
 pub async fn synchronize(client: Client, mut output: Sender<Update>) {
     client.send_queue().set_enabled(true).await;
     let account = client.user_id().unwrap().to_string();
+    let mut backfill = BackfillGuard(None);
     let mut signatures = std::collections::BTreeMap::new();
     let signature = |r: &Room| {
         (
@@ -233,6 +264,11 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
                                 && online.replace(true) != Some(true) {
                                 let _ = output.send(Update::Connectivity(account.clone(), true)).await;
                             }
+                            if matches!(state, State::Running)
+                                && matches!(health.get(), matrix_sdk_ui::sync_service::State::Running)
+                            {
+                                backfill.start(&client, &account, &output);
+                            }
                             continue;
                         }
                         state = health.next() => {
@@ -326,6 +362,7 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
                     }
                 }
                 initialized = true;
+                backfill.start(&client, &account, &output);
                 if changed {
                     let rooms = client.joined_rooms();
                     if output
@@ -435,6 +472,50 @@ pub enum History {
     Page,
     Recent,
 }
+
+const MIN_INITIAL_MESSAGES: usize = 30;
+const MAX_INITIAL_HISTORY_PAGES: usize = 15;
+const MANUAL_OLDER_TARGET_EVENTS: usize = 15;
+const MANUAL_OLDER_MAX_PAGES: usize = 5;
+
+pub(crate) fn needs_recent_history(
+    visible_messages: usize,
+    oldest_ts_ms: Option<u64>,
+    cutoff_ms: u64,
+    pages_fetched: usize,
+) -> bool {
+    pages_fetched < MAX_INITIAL_HISTORY_PAGES
+        && (visible_messages < MIN_INITIAL_MESSAGES || oldest_ts_ms.is_none_or(|ts| ts > cutoff_ms))
+}
+
+pub async fn paginate_older(timeline: &Timeline) -> Result<bool, matrix_sdk_ui::timeline::Error> {
+    let (mut items, stream) = timeline.subscribe().await;
+    futures_util::pin_mut!(stream);
+    let before = items.iter().filter(|i| i.as_event().is_some()).count();
+    for _ in 0..MANUAL_OLDER_MAX_PAGES {
+        if timeline.paginate_backwards(50).await? {
+            return Ok(true);
+        }
+        if let Ok(Some(changes)) =
+            tokio::time::timeout(Duration::from_millis(200), stream.next()).await
+        {
+            for change in changes {
+                change.apply(&mut items);
+            }
+            while let Some(Some(more)) = stream.next().now_or_never() {
+                for change in more {
+                    change.apply(&mut items);
+                }
+            }
+        }
+        let now = items.iter().filter(|i| i.as_event().is_some()).count();
+        if now.saturating_sub(before) >= MANUAL_OLDER_TARGET_EVENTS {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
 pub async fn watch_timeline(
     timeline: Arc<Timeline>,
     generation: u64,
@@ -453,21 +534,49 @@ pub async fn watch_timeline(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .saturating_sub(Duration::from_secs(3 * 86400))
-                .as_millis();
+                .as_millis() as u64;
+            let (mut hist_items, hist_stream) = t.subscribe().await;
+            futures_util::pin_mut!(hist_stream);
+            let mut pages = 0usize;
             loop {
-                let items = t.items().await;
-                if matches!(history, History::Recent)
-                    && items.iter().filter_map(|i| i.as_event()).any(|e| {
-                        (e.content().as_message().is_some() || e.content().is_unable_to_decrypt())
-                            && u128::from(u64::from(e.timestamp().get())) <= cutoff
-                    })
-                {
-                    break;
+                if matches!(history, History::Recent) {
+                    let mut visible_messages = 0usize;
+                    let mut oldest_ts_ms = None::<u64>;
+                    for e in hist_items.iter().filter_map(|i| i.as_event()) {
+                        if e.content().as_message().is_some() || e.content().is_unable_to_decrypt()
+                        {
+                            visible_messages += 1;
+                            let ts = u64::from(e.timestamp().get());
+                            oldest_ts_ms = Some(oldest_ts_ms.map_or(ts, |old| old.min(ts)));
+                        }
+                    }
+                    if !needs_recent_history(visible_messages, oldest_ts_ms, cutoff, pages) {
+                        break;
+                    }
                 }
-                drop(items);
                 match t.paginate_backwards(100).await {
-                    Ok(false) if matches!(history, History::Recent) => {}
-                    Ok(_) => break,
+                    Ok(false) if matches!(history, History::Recent) => {
+                        pages += 1;
+                        if let Ok(Some(changes)) =
+                            tokio::time::timeout(Duration::from_millis(200), hist_stream.next())
+                                .await
+                        {
+                            for change in changes {
+                                change.apply(&mut hist_items);
+                            }
+                            while let Some(Some(more)) = hist_stream.next().now_or_never() {
+                                for change in more {
+                                    change.apply(&mut hist_items);
+                                }
+                            }
+                        }
+                    }
+                    Ok(reached_start) => {
+                        if reached_start {
+                            let _ = out.send(Update::TimelineStart(generation, true)).await;
+                        }
+                        break;
+                    }
                     Err(e) => {
                         let _ = out
                             .send(Update::TimelineError(generation, e.to_string()))
@@ -478,6 +587,7 @@ pub async fn watch_timeline(
             }
         });
     }
+    let mut dirty = true;
     loop {
         for event in items.iter().rev().filter_map(|i| i.as_event()) {
             if fetches.len() >= 3 {
@@ -499,17 +609,20 @@ pub async fn watch_timeline(
                 });
             }
         }
-        let lines = items
-            .iter()
-            .filter(|item| item.as_event().is_some())
-            .cloned()
-            .collect();
-        if output
-            .send(Update::Timeline(generation, timeline.clone(), lines))
-            .await
-            .is_err()
-        {
-            break;
+        if dirty {
+            let lines = items
+                .iter()
+                .filter(|item| item.as_event().is_some())
+                .cloned()
+                .collect();
+            if output
+                .send(Update::Timeline(generation, timeline.clone(), lines))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            dirty = false;
         }
         let next = tokio::select! {
             changes=stream.next()=>changes,
@@ -518,8 +631,11 @@ pub async fn watch_timeline(
         let Some(changes) = next else {
             break;
         };
-        for change in changes {
-            change.apply(&mut items);
+        if !changes.is_empty() {
+            for change in changes {
+                change.apply(&mut items);
+            }
+            dirty = true;
         }
     }
 }

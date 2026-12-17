@@ -24,13 +24,21 @@ struct Row {
     item: Arc<TimelineItem>,
     timeline: std::sync::Weak<matrix_sdk_ui::timeline::Timeline>,
     room: Room,
+    rendered: RefCell<Option<((bool, bool), String)>>,
 }
 impl Row {
     fn render(&self, label: &gtk::Label) {
-        label.set_markup(&actions::render_body(
-            self.item.as_event().unwrap(),
-            self.continuation,
-        ));
+        let style = adw::StyleManager::default();
+        let theme = (style.is_dark(), style.is_high_contrast());
+        let mut cache = self.rendered.borrow_mut();
+        let markup = match cache.as_ref() {
+            Some((cached_theme, text)) if *cached_theme == theme => text.as_str(),
+            _ => {
+                let text = actions::render_body(self.item.as_event().unwrap(), self.continuation);
+                &cache.insert((theme, text)).1
+            }
+        };
+        label.set_markup(markup);
     }
 }
 
@@ -966,6 +974,7 @@ pub fn update(
                 item: next[index].clone(),
                 timeline: timeline.map(Arc::downgrade).unwrap_or_default(),
                 room: room.clone(),
+                rendered: RefCell::new(None),
             })
         })
         .collect();

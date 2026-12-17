@@ -7,7 +7,6 @@ use std::{error::Error, sync::Arc, time::Duration};
 pub type Failure = Box<dyn Error + Send + Sync>;
 pub enum Update {
     Connectivity(String, bool),
-    Indexing(String, bool),
     ReadBoundary(u64, Option<OwnedEventId>, u64),
     Account {
         account: crate::session::Account,
@@ -36,34 +35,6 @@ pub enum Update {
     TimelineStart(u64, bool),
     TimelineError(u64, String),
     Status(String),
-}
-
-struct BackfillGuard(Option<tokio::task::JoinHandle<()>>);
-impl BackfillGuard {
-    fn start(&mut self, client: &Client, account: &str, output: &Sender<Update>) {
-        if self.0.is_some() {
-            return;
-        }
-        let Some(event_cache) = client.event_cache().cloned() else {
-            return;
-        };
-        let account = account.to_owned();
-        let mut output = output.clone();
-        self.0 = Some(tokio::spawn(async move {
-            let _ = output.send(Update::Indexing(account.clone(), true)).await;
-            event_cache
-                .run_search_backfill(matrix_sdk::event_cache::SearchBackfillStrategy::Foreground)
-                .await;
-            let _ = output.send(Update::Indexing(account, false)).await;
-        }));
-    }
-}
-impl Drop for BackfillGuard {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
 }
 
 pub async fn attach_notifications(client: Client, output: Sender<Update>) {
@@ -134,7 +105,6 @@ fn activity_times(
 pub async fn synchronize(client: Client, mut output: Sender<Update>) {
     client.send_queue().set_enabled(true).await;
     let account = client.user_id().unwrap().to_string();
-    let mut backfill = BackfillGuard(None);
     let mut signatures = std::collections::BTreeMap::new();
     let signature = |r: &Room| {
         (
@@ -264,11 +234,6 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
                                 && online.replace(true) != Some(true) {
                                 let _ = output.send(Update::Connectivity(account.clone(), true)).await;
                             }
-                            if matches!(state, State::Running)
-                                && matches!(health.get(), matrix_sdk_ui::sync_service::State::Running)
-                            {
-                                backfill.start(&client, &account, &output);
-                            }
                             continue;
                         }
                         state = health.next() => {
@@ -362,7 +327,6 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
                     }
                 }
                 initialized = true;
-                backfill.start(&client, &account, &output);
                 if changed {
                     let rooms = client.joined_rooms();
                     if output
@@ -410,31 +374,48 @@ pub enum Focus {
 pub async fn watch(room: Room, generation: u64, target: Option<Focus>, mut output: Sender<Update>) {
     use matrix_sdk_ui::timeline::{TimelineEventFocusThreadMode, TimelineFocus};
     let thread = matches!(target, Some(Focus::Thread(_)));
-    if !thread {
-        use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType};
-        let count = room.num_unread_messages();
-        let mut newest = None;
-        if count > 0 || room.is_marked_unread() {
-            for kind in [ReceiptType::ReadPrivate, ReceiptType::Read] {
-                for scope in [ReceiptThread::Main, ReceiptThread::Unthreaded] {
-                    if let Ok(Some((id, r))) = room
-                        .load_user_receipt(kind.clone(), &scope, room.client().user_id().unwrap())
-                        .await
-                        && newest.as_ref().is_none_or(|(ts, _)| r.ts > *ts)
-                    {
-                        newest = Some((r.ts, id));
+    let read_boundary = (!thread).then(|| {
+        let room = room.clone();
+        let mut output = output.clone();
+        tokio::spawn(async move {
+            use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType};
+            let count = room.num_unread_messages();
+            let mut newest = None;
+            if count > 0 || room.is_marked_unread() {
+                for kind in [ReceiptType::ReadPrivate, ReceiptType::Read] {
+                    for scope in [ReceiptThread::Main, ReceiptThread::Unthreaded] {
+                        if let Ok(Some((id, r))) = room
+                            .load_user_receipt(
+                                kind.clone(),
+                                &scope,
+                                room.client().user_id().unwrap(),
+                            )
+                            .await
+                            && newest.as_ref().is_none_or(|(ts, _)| r.ts > *ts)
+                        {
+                            newest = Some((r.ts, id));
+                        }
                     }
                 }
             }
+            let _ = output
+                .send(Update::ReadBoundary(
+                    generation,
+                    newest.map(|(_, id)| id),
+                    count,
+                ))
+                .await;
+        })
+    });
+    struct AbortTask(Option<tokio::task::JoinHandle<()>>);
+    impl Drop for AbortTask {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
         }
-        let _ = output
-            .send(Update::ReadBoundary(
-                generation,
-                newest.map(|(_, id)| id),
-                count,
-            ))
-            .await;
     }
+    let _read_boundary_guard = AbortTask(read_boundary);
     let live = target.is_none();
     let builder = room.timeline_builder();
     let builder = match target {
@@ -473,8 +454,9 @@ pub enum History {
     Recent,
 }
 
-const MIN_INITIAL_MESSAGES: usize = 30;
-const MAX_INITIAL_HISTORY_PAGES: usize = 15;
+const MIN_INITIAL_MESSAGES: usize = 10;
+const INITIAL_BACKFILL_BATCH: u16 = 30;
+const MAX_INITIAL_HISTORY_PAGES: usize = 8;
 const MANUAL_OLDER_TARGET_EVENTS: usize = 15;
 const MANUAL_OLDER_MAX_PAGES: usize = 5;
 
@@ -524,6 +506,23 @@ pub async fn watch_timeline(
 ) {
     let (mut items, stream) = timeline.subscribe().await;
     futures_util::pin_mut!(stream);
+    // Publish initial cached events to the UI before spawning background history work.
+    let initial_lines: Vec<_> = items
+        .iter()
+        .filter(|item| item.as_event().is_some())
+        .cloned()
+        .collect();
+    if output
+        .send(Update::Timeline(
+            generation,
+            timeline.clone(),
+            initial_lines,
+        ))
+        .await
+        .is_err()
+    {
+        return;
+    }
     let mut fetched = std::collections::HashSet::new();
     let mut fetches = tokio::task::JoinSet::new();
     if !matches!(history, History::None) {
@@ -554,7 +553,7 @@ pub async fn watch_timeline(
                         break;
                     }
                 }
-                match t.paginate_backwards(100).await {
+                match t.paginate_backwards(INITIAL_BACKFILL_BATCH).await {
                     Ok(false) if matches!(history, History::Recent) => {
                         pages += 1;
                         if let Ok(Some(changes)) =
@@ -587,7 +586,7 @@ pub async fn watch_timeline(
             }
         });
     }
-    let mut dirty = true;
+    let mut dirty = false;
     loop {
         for event in items.iter().rev().filter_map(|i| i.as_event()) {
             if fetches.len() >= 3 {

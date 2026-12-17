@@ -132,16 +132,8 @@ fn client_builder() -> matrix_sdk::ClientBuilder {
         .with_threading_support(matrix_sdk::ThreadingSupport::Enabled {
             with_subscriptions: false,
         })
-        .with_enable_automatic_back_pagination(true)
         .request_config(matrix_sdk::config::RequestConfig::short_retry())
         .handle_refresh_tokens()
-}
-
-fn configure_event_cache(client: &Client) {
-    if let Some(cache) = client.event_cache() {
-        cache.config_mut().max_concurrent_back_paginations =
-            std::num::NonZeroUsize::new(2).unwrap();
-    }
 }
 
 async fn open(server: &str, path: &Path, key: &str, resolved: bool) -> Result<Client, Failure> {
@@ -151,7 +143,7 @@ async fn open(server: &str, path: &Path, key: &str, resolved: bool) -> Result<Cl
     } else {
         builder.server_name_or_homeserver_url(server)
     };
-    let client = builder
+    Ok(builder
         .search_index_store(
             matrix_sdk::search_index::SearchIndexStoreKind::EncryptedDirectory(
                 path.join("search"),
@@ -160,9 +152,7 @@ async fn open(server: &str, path: &Path, key: &str, resolved: bool) -> Result<Cl
         )
         .sqlite_store(path, Some(key))
         .build()
-        .await?;
-    configure_event_cache(&client);
-    Ok(client)
+        .await?)
 }
 
 #[derive(Clone)]
@@ -239,12 +229,10 @@ pub async fn login(
         let client = if persist {
             open(&server, &path, &key, false).await?
         } else {
-            let client = client_builder()
+            client_builder()
                 .server_name_or_homeserver_url(&server)
                 .build()
-                .await?;
-            configure_event_cache(&client);
-            client
+                .await?
         };
         let authenticate = async {
             if browser && client.oauth().server_metadata().await.is_ok() {

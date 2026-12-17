@@ -115,6 +115,119 @@ fn highlight_excerpt(excerpt: &str, needle: &str) -> String {
     }
 }
 
+type MessageHit = (
+    Room,
+    Option<matrix_sdk::ruma::MilliSecondsSinceUnixEpoch>,
+    OwnedEventId,
+    String,
+    String,
+);
+
+fn format_hit(hit: &MessageHit, needle: &str) -> String {
+    let (room, ts, _, sender, excerpt) = hit;
+    let date = ts
+        .and_then(|v| glib::DateTime::from_unix_local((u64::from(v.get()) / 1000) as i64).ok())
+        .and_then(|d| d.format("%F %R").ok())
+        .unwrap_or_default();
+    let title = format!(
+        "{} · {} · {}\n{} · ",
+        room_name(room),
+        room.client().user_id().unwrap(),
+        date,
+        sender
+    );
+    let mut markup = glib::markup_escape_text(&title).to_string();
+    markup.push_str(&highlight_excerpt(excerpt, needle));
+    markup
+}
+
+async fn server_search(
+    client: matrix_sdk::Client,
+    query: String,
+    max_hits: usize,
+) -> Vec<MessageHit> {
+    use matrix_sdk::ruma::{
+        MilliSecondsSinceUnixEpoch, OwnedRoomId,
+        api::client::search::search_events::v3::{
+            Categories, Criteria, EventContext, OrderBy, Request, SearchKeys,
+        },
+    };
+    let mut criteria = Criteria::new(query);
+    criteria.keys = Some(vec![SearchKeys::ContentBody]);
+    criteria.order_by = Some(OrderBy::Recent);
+    criteria.filter.limit = Some((max_hits as u32).into());
+    criteria.event_context = EventContext::new();
+    criteria.event_context.before_limit = 0u32.into();
+    criteria.event_context.after_limit = 0u32.into();
+    let mut categories = Categories::new();
+    categories.room_events = Some(criteria);
+    let req = Request::new(categories);
+    let config = matrix_sdk::config::RequestConfig::new()
+        .disable_retry()
+        .timeout(Duration::from_secs(4));
+    let Ok(resp) = client.send(req).with_request_config(config).await else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    for item in resp.search_categories.room_events.results {
+        let Some(raw) = item.result else { continue };
+        let Ok(Some(room_id)) = raw.get_field::<OwnedRoomId>("room_id") else {
+            continue;
+        };
+        let Some(room) = client.get_room(&room_id) else {
+            continue;
+        };
+        let Ok(Some(content)) = raw.get_field::<serde_json::Value>("content") else {
+            continue;
+        };
+        let relation = content.get("m.relates_to");
+        let (id, body) = if relation
+            .and_then(|r| r.get("rel_type"))
+            .and_then(|s| s.as_str())
+            == Some("m.replace")
+        {
+            let Some(id) = relation
+                .and_then(|r| r.get("event_id"))
+                .and_then(|s| s.as_str())
+                .and_then(|s| s.try_into().ok())
+            else {
+                continue;
+            };
+            let Some(body) = content
+                .get("m.new_content")
+                .and_then(|c| c.get("body"))
+                .and_then(|s| s.as_str())
+            else {
+                continue;
+            };
+            (id, body)
+        } else {
+            let Ok(Some(id)) = raw.get_field::<OwnedEventId>("event_id") else {
+                continue;
+            };
+            let Some(body) = content
+                .get("body")
+                .and_then(|v| v.as_str())
+                .or_else(|| content.get("filename").and_then(|v| v.as_str()))
+            else {
+                continue;
+            };
+            (id, body)
+        };
+        let ts = raw
+            .get_field::<MilliSecondsSinceUnixEpoch>("origin_server_ts")
+            .ok()
+            .flatten();
+        let sender = raw
+            .get_field::<String>("sender")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        hits.push((room, ts, id, sender, compact_excerpt(body)));
+    }
+    hits
+}
+
 pub(crate) fn result_message(
     event: &matrix_sdk::deserialized_responses::TimelineEvent,
 ) -> Option<(OwnedEventId, String)> {
@@ -321,7 +434,6 @@ pub(super) fn install(
             let query = entry.text().to_string();
             let trimmed = query.trim().to_owned();
             let accounts = state.borrow();
-            let indexing = !accounts.indexing.is_empty();
             let current_scope = scope.get();
             if current_scope != 2 {
                 let mut candidates = Vec::new();
@@ -380,11 +492,7 @@ pub(super) fn install(
             }
             if trimmed.is_empty() || current_scope == 1 {
                 status.set_text(if current_scope == 2 {
-                    if indexing {
-                        "Type to search messages (indexing older history in background…)"
-                    } else {
-                        "Type to search local message history"
-                    }
+                    "Type to search messages"
                 } else if hits.borrow().is_empty() {
                     "No matching rooms"
                 } else {
@@ -394,8 +502,12 @@ pub(super) fn install(
             }
             let clients: Vec<_> = accounts
                 .rooms
-                .values()
-                .filter_map(|rooms| rooms.first().map(Room::client))
+                .iter()
+                .filter_map(|(account, rooms)| {
+                    rooms
+                        .first()
+                        .map(|room| (room.client(), !accounts.offline.contains(account)))
+                })
                 .collect();
             let loaded_hits: Vec<_> = accounts
                 .selected
@@ -422,11 +534,7 @@ pub(super) fn install(
                         .collect()
                 })
                 .unwrap_or_default();
-            status.set_text(if indexing {
-                "Searching locally available history (indexing older messages…)…"
-            } else {
-                "Searching locally available history…"
-            });
+            status.set_text("Searching messages…");
             glib::spawn_future_local(glib::clone!(
                 #[strong]
                 request,
@@ -449,6 +557,12 @@ pub(super) fn install(
                     }
                     let needle = trimmed.clone();
                     let index_query = tantivy_query(&trimmed);
+                    let online_clients: Vec<_> = clients
+                        .iter()
+                        .filter(|(_, online)| *online)
+                        .map(|(c, _)| c.clone())
+                        .collect();
+                    let local_clients: Vec<_> = clients.into_iter().map(|(c, _)| c).collect();
                     let task = runtime.spawn(async move {
                         let mut found = Vec::new();
                         let mut seen = HashSet::new();
@@ -468,7 +582,7 @@ pub(super) fn install(
                             }
                         }
                         if let Some(index_query) = index_query {
-                            for client in clients {
+                            for client in local_clients {
                                 let account =
                                     client.user_id().map(|u| u.to_string()).unwrap_or_default();
                                 let mut pages =
@@ -527,63 +641,79 @@ pub(super) fn install(
                             }
                         }
                         found.sort_by_key(|(_, ts, ..)| std::cmp::Reverse(*ts));
-                        (found, errors)
+                        (found, seen, errors)
                     });
                     *request.borrow_mut() = Some(task.abort_handle());
                     let result = task.await;
                     if generation.get() != seq {
                         return;
                     }
-                    match result {
-                        Ok((found, errors)) => {
+                    let (mut message_count, mut seen, errors) = match result {
+                        Ok((found, seen, errors)) => {
                             let message_count = found.len();
                             more.set_visible(message_count > max_hits && max_hits < 240);
-                            for (room, ts, event, sender, excerpt) in
-                                found.into_iter().take(max_hits)
-                            {
-                                let date = ts
-                                    .and_then(|v| {
-                                        glib::DateTime::from_unix_local(
-                                            (u64::from(v.get()) / 1000) as i64,
-                                        )
-                                        .ok()
-                                    })
-                                    .and_then(|d| d.format("%F %R").ok())
-                                    .unwrap_or_default();
-                                let title = format!(
-                                    "{} · {} · {}\n{} · ",
-                                    room_name(&room),
-                                    room.client().user_id().unwrap(),
-                                    date,
-                                    sender
-                                );
-                                let mut markup = glib::markup_escape_text(&title).to_string();
-                                markup.push_str(&highlight_excerpt(&excerpt, &needle));
-                                results.append(&markup);
-                                hits.borrow_mut().push((room, Some(event)));
+                            for hit in found.into_iter().take(max_hits) {
+                                results.append(&format_hit(&hit, &needle));
+                                hits.borrow_mut().push((hit.0, Some(hit.2)));
                             }
-                            status.set_text(if !errors.is_empty() && message_count == 0 {
-                                &errors[0]
-                            } else if hits.borrow().is_empty() {
-                                if indexing {
-                                    "No results yet — indexing older history in background…"
-                                } else {
-                                    "No results in locally available history"
-                                }
-                            } else if message_count == 0 {
-                                if indexing {
-                                    "Matching rooms only — indexing older message history…"
-                                } else {
-                                    "Matching rooms only — no message hits in locally available history"
-                                }
-                            } else if indexing {
-                                "Locally available history (indexing older messages…)"
-                            } else {
-                                "Locally available history"
-                            });
+                            (message_count, seen, errors)
                         }
-                        Err(e) => status.set_text(&e.to_string()),
+                        Err(e) => {
+                            status.set_text(&e.to_string());
+                            return;
+                        }
+                    };
+                    if !online_clients.is_empty() && message_count < max_hits {
+                        let remaining = max_hits - message_count;
+                        let server_query = trimmed.clone();
+                        let server_task = runtime.spawn(async move {
+                            let mut remote = Vec::new();
+                            for client in online_clients {
+                                remote.extend(
+                                    server_search(client, server_query.clone(), remaining).await,
+                                );
+                            }
+                            remote.sort_by_key(|(_, ts, ..)| std::cmp::Reverse(*ts));
+                            remote
+                        });
+                        *request.borrow_mut() = Some(server_task.abort_handle());
+                        if let Ok(remote) = server_task.await {
+                            if generation.get() != seq {
+                                return;
+                            }
+                            for hit in remote {
+                                if message_count >= max_hits {
+                                    break;
+                                }
+                                let key = (
+                                    hit.0
+                                        .client()
+                                        .user_id()
+                                        .map(|u| u.to_string())
+                                        .unwrap_or_default(),
+                                    hit.0.room_id().to_owned(),
+                                    hit.2.clone(),
+                                );
+                                if seen.insert(key) {
+                                    results.append(&format_hit(&hit, &needle));
+                                    hits.borrow_mut().push((hit.0, Some(hit.2)));
+                                    message_count += 1;
+                                }
+                            }
+                        }
                     }
+                    if generation.get() != seq {
+                        return;
+                    }
+                    status.set_text(if !errors.is_empty() && message_count == 0 {
+                        &errors[0]
+                    } else if hits.borrow().is_empty() {
+                        "No matching messages"
+                    } else if message_count == 0 {
+                        "Matching rooms only — no message hits"
+                    } else {
+                        "Local and unencrypted server history"
+                    });
                 }
             ));
         }

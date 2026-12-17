@@ -34,7 +34,6 @@ type SelectSidebarRoom = Rc<dyn Fn(Option<&Room>)>;
 #[derive(Default)]
 struct State {
     offline: std::collections::BTreeSet<String>,
-    indexing: std::collections::BTreeSet<String>,
     select_sidebar_room: Option<SelectSidebarRoom>,
     silenced: std::collections::BTreeSet<String>,
     sliding: BTreeMap<String, Arc<matrix_sdk_ui::room_list_service::RoomListService>>,
@@ -702,8 +701,10 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
     scroll.connect_edge_reached(glib::clone!(
         #[strong]
         load_older,
+        #[strong]
+        adjustment,
         move |_, edge| {
-            if edge == gtk::PositionType::Top {
+            if edge == gtk::PositionType::Top && adjustment.upper() > adjustment.page_size() + 1. {
                 load_older();
             }
         }
@@ -1174,11 +1175,14 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             }
         }
     ));
+    let anchor_timer = Rc::new(RefCell::new(None::<glib::SourceId>));
     adjustment.connect_value_changed(glib::clone!(
         #[strong]
         state,
         #[strong]
         workspace,
+        #[strong]
+        anchor_timer,
         #[weak]
         scroll,
         move |adj| {
@@ -1192,34 +1196,70 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
             if s.view_focus.is_none() && !s.loading_older {
                 s.stick_bottom = at_bottom;
             }
-            let Some((owner, room)) = &s.selected else {
-                return;
-            };
-            let id = room.room_id().as_str();
-            let mut anchor = None;
-            if s.view_focus.is_some() || !at_bottom {
-                let mut picked =
-                    scroll.pick(f64::from(scroll.width()) * 0.5, 4., gtk::PickFlags::DEFAULT);
-                while let Some(w) = picked {
-                    if let Ok(event) = matrix_sdk::ruma::EventId::parse(w.widget_name()) {
-                        anchor = Some(event);
-                        break;
-                    }
-                    picked = w.parent();
-                }
-                if anchor.is_none() {
-                    return;
-                }
+            let generation = s.generation;
+            drop(s);
+            if let Some(source) = anchor_timer.borrow_mut().take() {
+                source.remove();
             }
-            if workspace.get(owner, |v| v.anchors.get(id) != anchor.as_ref()) == Some(true) {
-                workspace.change(owner, |v| {
-                    if let Some(e) = anchor {
-                        v.anchors.insert(id.to_owned(), e);
-                    } else {
-                        v.anchors.remove(id);
+            let timer = anchor_timer.clone();
+            let adj = adj.clone();
+            let id = glib::timeout_add_local_once(
+                std::time::Duration::from_millis(150),
+                glib::clone!(
+                    #[strong]
+                    state,
+                    #[strong]
+                    workspace,
+                    #[weak]
+                    scroll,
+                    move || {
+                        timer.borrow_mut().take();
+                        let Ok(s) = state.try_borrow() else {
+                            return;
+                        };
+                        if s.generation != generation || s.timeline.is_none() || !scroll.is_mapped()
+                        {
+                            return;
+                        }
+                        let Some((owner, room)) = &s.selected else {
+                            return;
+                        };
+                        let at_bottom = adj.upper() - adj.page_size() - adj.value() <= 24.;
+                        let id = room.room_id().as_str();
+                        let mut anchor = None;
+                        if s.view_focus.is_some() || !at_bottom {
+                            let mut picked = scroll.pick(
+                                f64::from(scroll.width()) * 0.5,
+                                4.,
+                                gtk::PickFlags::DEFAULT,
+                            );
+                            while let Some(w) = picked {
+                                if let Ok(event) = matrix_sdk::ruma::EventId::parse(w.widget_name())
+                                {
+                                    anchor = Some(event);
+                                    break;
+                                }
+                                picked = w.parent();
+                            }
+                            if anchor.is_none() {
+                                return;
+                            }
+                        }
+                        if workspace.get(owner, |v| v.anchors.get(id) != anchor.as_ref())
+                            == Some(true)
+                        {
+                            workspace.change(owner, |v| {
+                                if let Some(e) = anchor {
+                                    v.anchors.insert(id.to_owned(), e);
+                                } else {
+                                    v.anchors.remove(id);
+                                }
+                            });
+                        }
                     }
-                });
-            }
+                ),
+            );
+            *anchor_timer.borrow_mut() = Some(id);
         }
     ));
     latest.connect_clicked(glib::clone!(
@@ -1529,6 +1569,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         std::path::Path::new("/.flatpak-info").exists(),
     );
     let verification_window = window.clone();
+    let scroll_seq = Rc::new(std::cell::Cell::new(0u64));
     let mut last_restored = 0;
     let mut restored_generation = 0;
     glib::spawn_future_local(async move {
@@ -1701,7 +1742,6 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         s.rooms.remove(&name);
                         s.sliding.remove(&name);
                         s.offline.remove(&name);
-                        s.indexing.remove(&name);
                     }
                     drop(s);
                     if paused {
@@ -1745,7 +1785,6 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     s.rooms.remove(&name);
                     s.activity.remove(&name);
                     s.offline.remove(&name);
-                    s.indexing.remove(&name);
                     s.silenced.remove(&name);
                     s.groups.retain(|(a, _), _| a != &name);
                     s.recent.retain(|(a, _)| a != &name);
@@ -1760,14 +1799,6 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         welcome.set_description(Some("Add a Matrix account to get started."));
                     }
                     status.set_text("Signed out");
-                }
-                Update::Indexing(account, active) => {
-                    let mut s = state.borrow_mut();
-                    if active && s.accounts.contains_key(&account) {
-                        s.indexing.insert(account);
-                    } else {
-                        s.indexing.remove(&account);
-                    }
                 }
                 Update::TimelineStart(g, reached) => {
                     let mut s = state.borrow_mut();
@@ -1910,15 +1941,22 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         && (changed_last || (s.stick_bottom && prepended.is_some()))
                     {
                         list.scroll_to(lines.len() as u32 - 1, gtk::ListScrollFlags::NONE, None);
+                        let seq = scroll_seq.get().wrapping_add(1);
+                        scroll_seq.set(seq);
                         let frames = std::cell::Cell::new(0);
                         list.add_tick_callback(glib::clone!(
                             #[strong]
                             adjustment,
                             #[strong]
                             state,
+                            #[strong]
+                            scroll_seq,
                             move |_, _| {
                                 let s = state.borrow();
-                                if s.generation == g && (s.stick_bottom || changed_last) {
+                                if scroll_seq.get() == seq
+                                    && s.generation == g
+                                    && (s.stick_bottom || changed_last)
+                                {
                                     adjustment.set_value(
                                         (adjustment.upper() - adjustment.page_size()).max(0.),
                                     );

@@ -1,0 +1,15 @@
+---
+source: src/snapshot_tests.rs
+expression: content
+---
+{
+  "msgtype": "m.text",
+  "body": "# Agenda\n\nPing [Alice](https://matrix.to/#/@alice:example.org) about `code`.\n\n> Quoted [Bob](https://matrix.to/#/@bob:example.org) must not become a mention.\n\n| Gate | Tier |\n| --- | --- |\n| Clippy | 1 |\n| Kani | 2 |",
+  "format": "org.matrix.custom.html",
+  "formatted_body": "<h1>Agenda</h1>\n<p>Ping <a href=\"https://matrix.to/#/@alice:example.org\">Alice</a> about <code>code</code>.</p>\n<blockquote>\n<p>Quoted <a href=\"https://matrix.to/#/@bob:example.org\">Bob</a> must not become a mention.</p>\n</blockquote>\n<table><thead><tr><th>Gate</th><th>Tier</th></tr></thead><tbody>\n<tr><td>Clippy</td><td>1</td></tr>\n<tr><td>Kani</td><td>2</td></tr>\n</tbody></table>\n",
+  "m.mentions": {
+    "user_ids": [
+      "@alice:example.org"
+    ]
+  }
+}

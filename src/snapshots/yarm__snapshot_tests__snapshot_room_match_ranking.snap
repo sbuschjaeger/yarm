@@ -1,0 +1,42 @@
+---
+source: src/snapshot_tests.rs
+expression: ranks
+---
+[
+  [
+    "Ewald",
+    0
+  ],
+  [
+    "Ewald Meyer",
+    1
+  ],
+  [
+    "Dr. Ewald",
+    2
+  ],
+  [
+    "Team Ewald Chat",
+    2
+  ],
+  [
+    "General",
+    4
+  ],
+  [
+    "Notes",
+    4
+  ],
+  [
+    "Random",
+    5
+  ],
+  [
+    "Engineering Workflow And Live Demos",
+    6
+  ],
+  [
+    "Unrelated",
+    null
+  ]
+]

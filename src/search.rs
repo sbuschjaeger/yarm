@@ -15,11 +15,12 @@ use tokio::runtime::Runtime;
 pub type Open = Rc<dyn Fn(Room, Option<crate::backend::Focus>)>;
 type Hit = (Room, Option<OwnedEventId>);
 
+#[cfg(test)]
+use yarm::verify::fuzzy_matches as matches;
 /// Upper bound character for Tantivy range-based prefix queries on `SimpleTokenizer` text fields.
 /// U+2FA1D is alphanumeric, lowercase, and sorts after BMP scripts (Latin, Greek, Cyrillic, CJK).
-const PREFIX_UPPER: char = '\u{2fa1d}';
-/// Tantivy's default `RemoveLongFilter` drops tokens of 40 bytes or more.
-const TANTIVY_TOKEN_BYTE_LIMIT: usize = 40;
+pub(crate) use yarm::verify::tantivy_query;
+use yarm::verify::{highlight_excerpt, matches_all_terms, room_match_rank};
 
 fn compact_excerpt(body: &str) -> String {
     body.split_whitespace()
@@ -28,91 +29,6 @@ fn compact_excerpt(body: &str) -> String {
         .chars()
         .take(150)
         .collect()
-}
-
-pub(crate) fn tantivy_query(raw: &str) -> Option<String> {
-    let lowered = raw.to_lowercase();
-    let clauses: Vec<String> = lowered
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|token| !token.is_empty() && token.len() < TANTIVY_TOKEN_BYTE_LIMIT)
-        .map(|token| {
-            if token.chars().count() >= 3
-                && token.len() + PREFIX_UPPER.len_utf8() < TANTIVY_TOKEN_BYTE_LIMIT
-            {
-                format!("+body:[{token} TO {token}{PREFIX_UPPER}]")
-            } else {
-                format!("+\"{token}\"")
-            }
-        })
-        .collect();
-    (!clauses.is_empty()).then(|| clauses.join(" "))
-}
-
-fn matches_all_terms(text: &str, query: &str) -> bool {
-    let lower = text.to_lowercase();
-    let query_lower = query.to_lowercase();
-    let mut terms = query_lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .peekable();
-    if terms.peek().is_some() {
-        terms.all(|term| lower.contains(term))
-    } else {
-        query_lower
-            .split_whitespace()
-            .all(|term| lower.contains(term))
-    }
-}
-
-fn find_ci_span(text: &str, needle: &str) -> Option<(usize, usize)> {
-    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
-    if needle_chars.is_empty() {
-        return None;
-    }
-    let text_chars: Vec<(usize, char)> = text.char_indices().collect();
-    for start_idx in 0..text_chars.len() {
-        let mut ti = start_idx;
-        let mut ni = 0;
-        while ti < text_chars.len() && ni < needle_chars.len() {
-            let mut matched = true;
-            for lc in text_chars[ti].1.to_lowercase() {
-                if ni >= needle_chars.len() || needle_chars[ni] != lc {
-                    matched = false;
-                    break;
-                }
-                ni += 1;
-            }
-            if !matched {
-                break;
-            }
-            ti += 1;
-        }
-        if ni == needle_chars.len() {
-            let start = text_chars[start_idx].0;
-            let end = text_chars.get(ti).map_or(text.len(), |(pos, _)| *pos);
-            return Some((start, end));
-        }
-    }
-    None
-}
-
-fn highlight_excerpt(excerpt: &str, needle: &str) -> String {
-    let trimmed = needle.trim();
-    let span = find_ci_span(excerpt, trimmed).or_else(|| {
-        trimmed
-            .split_whitespace()
-            .find_map(|term| find_ci_span(excerpt, term))
-    });
-    if let Some((start, end)) = span {
-        format!(
-            "{}<b>{}</b>{}",
-            glib::markup_escape_text(&excerpt[..start]),
-            glib::markup_escape_text(&excerpt[start..end]),
-            glib::markup_escape_text(&excerpt[end..])
-        )
-    } else {
-        glib::markup_escape_text(excerpt).to_string()
-    }
 }
 
 type MessageHit = (
@@ -251,63 +167,6 @@ pub(crate) fn result_message(
         (event.event_id()?.to_owned(), body)
     };
     Some((id, compact_excerpt(body)))
-}
-
-fn matches(text: &str, query: &str) -> bool {
-    let lower = text.to_lowercase();
-    let mut chars = lower.chars();
-    query
-        .to_lowercase()
-        .chars()
-        .all(|needle| chars.any(|c| c == needle))
-}
-
-fn room_match_rank(
-    name: &str,
-    alias: Option<&str>,
-    group: &str,
-    room_id: &str,
-    query: &str,
-) -> Option<u8> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Some(0);
-    }
-    let name_lower = name.to_lowercase();
-    if name_lower == q {
-        return Some(0);
-    }
-    if name_lower.starts_with(&q) {
-        return Some(1);
-    }
-    if name_lower
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|word| word.starts_with(&q))
-    {
-        return Some(2);
-    }
-    if name_lower.contains(&q) {
-        return Some(3);
-    }
-    let alias_lower = alias.map(str::to_lowercase);
-    let group_lower = group.to_lowercase();
-    if alias_lower
-        .as_deref()
-        .is_some_and(|a| a.contains(&q) || a.strip_prefix('#').is_some_and(|s| s.starts_with(&q)))
-        || group_lower.contains(&q)
-    {
-        return Some(4);
-    }
-    if room_id.to_lowercase().contains(&q) {
-        return Some(5);
-    }
-    if matches(&name_lower, &q) {
-        return Some(6);
-    }
-    if alias_lower.as_deref().is_some_and(|a| matches(a, &q)) || matches(&group_lower, &q) {
-        return Some(7);
-    }
-    None
 }
 
 pub(super) fn install(

@@ -1,5 +1,5 @@
 [package]
-name = "matrix-native-dev"
+name = "yarm"
 version = "0.1.1"
 edition = "2024"
 publish = false
@@ -32,3 +32,18 @@ image = { version = "0.25", default-features = false, features = ["png","jpeg","
 eyeball = "0.8"
 matrix-sdk-crypto = "0.20"
 adw = { version = "0.9", package = "libadwaita", features = ["v1_4"] }
+
+[dev-dependencies]
+insta = { version = "1", features = ["json"] }
+proptest = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"

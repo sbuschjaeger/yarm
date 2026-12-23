@@ -14,9 +14,9 @@ for pass in 1 2; do
     ./install.sh --prefix "$prefix"
     app="$prefix/share/applications/org.example.MatrixNativeDev.desktop"
     desktop-file-validate "$app"
-    grep -Fxq "Exec=\"$prefix/bin/matrix-native-dev\"" "$app"
-    grep -Fxq "Exec=\"$prefix/bin/matrix-native-dev\" --gapplication-service" "$prefix/share/dbus-1/services/org.example.MatrixNativeDev.service"
-    if ((pass == 1)); then sha256sum "$prefix/bin/matrix-native-dev" > "$work/installed.sha"; fi
+    grep -Fxq "Exec=\"$prefix/bin/yarm\"" "$app"
+    grep -Fxq "Exec=\"$prefix/bin/yarm\" --gapplication-service" "$prefix/share/dbus-1/services/org.example.MatrixNativeDev.service"
+    if ((pass == 1)); then sha256sum "$prefix/bin/yarm" > "$work/installed.sha"; fi
 done
 mkdir "$work/tools"
 cat > "$work/tools/cargo" <<'STUB'

@@ -1,0 +1,26 @@
+---
+source: src/snapshot_tests.rs
+expression: rendered
+---
+[
+  [
+    "feasib",
+    "+body:[feasib TO feasib𪘀]"
+  ],
+  [
+    "hi",
+    "+\"hi\""
+  ],
+  [
+    "Prüfung & Matrix-Client!",
+    "+body:[prüfung TO prüfung𪘀] +body:[matrix TO matrix𪘀] +body:[client TO client𪘀]"
+  ],
+  [
+    "a verylongtokenthatexceedsthefortybytelimitfortantivy ok",
+    "+\"a\" +\"ok\""
+  ],
+  [
+    "   ...   ",
+    null
+  ]
+]

@@ -28,7 +28,7 @@ make install-files PREFIX=%{_prefix} DESTDIR=%{buildroot}
 %files
 %doc README.md
 %license %{_datadir}/licenses/org.example.MatrixNativeDev/LICENSE
-%{_bindir}/matrix-native-dev
+%{_bindir}/yarm
 %{_datadir}/applications/org.example.MatrixNativeDev.desktop
 %{_datadir}/dbus-1/services/org.example.MatrixNativeDev.service
 %{_datadir}/metainfo/org.example.MatrixNativeDev.metainfo.xml

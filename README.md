@@ -42,7 +42,28 @@ Choose **Add account**, enter your homeserver, and sign in with a password or th
 
 For a disposable room with test contacts and messages, run `./tests/run-demo.sh` from a graphical session and use the homeserver and credentials printed in the terminal. The demo needs uv, D-Bus, and gnome-keyring.
 
-The [usage guide](docs/usage.md) covers notifications, backups, keyboard shortcuts, attachments, and LanguageTool Premium. Run `make test` for formatting, compilation, Clippy, and unit tests. On a machine with Mutter and Python GObject, run the disposable GUI suite with a private Wayland display using `MATRIX_TEST_HEADLESS=1 tests/run-local.sh gui_tests::native_send_and_history`. Performance measurements and outstanding work are in the [acceptance checklist](todo.md).
+The [usage guide](docs/usage.md) covers notifications, backups, keyboard shortcuts, attachments, and LanguageTool Premium. Run `just verify` (or `make verify`) for the full Tier 1 verification suite (formatting, Clippy, unit/snapshot/property tests, `cargo-deny`, static ratchets, diff-scoped mutation testing, and shell/workflow/AppStream validation), and `scripts/verify-ui.sh` for deterministic GTK4 screenshot baseline checks. See [docs/verification-plan.md](docs/verification-plan.md) and [docs/feature-map.md](docs/feature-map.md) for all verification gates, UI selectors, and evidence artifacts. Performance measurements and outstanding work are in the [acceptance checklist](todo.md).
+
+## Verification dependencies
+
+Install the exact pinned Linux x86_64 verification tools (identical to CI, SHA-256 verified) into `~/.local/bin`:
+
+```sh
+packaging/ci/tools.sh ~/.local/bin lint
+packaging/ci/tools.sh ~/.local/bin verify
+```
+
+| Tool | Pinned Version | Used By |
+| --- | --- | --- |
+| Rust toolchain (`rust-toolchain.toml`) | `1.100.0` (`clippy`, `rustfmt`) | All builds, lints, tests |
+| `cargo-nextest` | `0.9.154` | `just verify`, CI unit/snapshot/property test runner |
+| `cargo-deny` | `0.22.3` | `just verify`, advisory/license/ban/source checks |
+| `cargo-mutants` | `27.1.0` | `just verify` (`--in-diff`), weekly full mutation score |
+| `cargo-insta` | `1.49.0` | Snapshot review (`cargo insta review`) |
+| `just` | `1.59.0` | Single-command `just verify` / `just verify-full` |
+| `shellcheck` / `actionlint` / `appstreamcli` | `0.12.0` / `1.7.12` / distro | Shell, workflow, and AppStream metadata checks |
+| `mutter` (or `xvfb-run` + `openbox`), `dbus-run-session`, Python 3 + Pillow (`uv`) | distro / `uv 0.9.18` | `scripts/verify-ui.sh` and disposable Synapse GUI suite |
+| `kani-verifier`, `cargo-fuzz` (+ Rust nightly) | CI Tier 2 | Nightly formal proofs (`cargo kani --locked --lib`) and fuzzing |
 
 For Debian 13 amd64 and Fedora 44 x86_64, tagged [GitHub Releases](https://github.com/sbuschjaeger/yarm/releases) are the distribution point. Install the matching downloaded file with `sudo apt install ./yarm_<version>_debian13_amd64.deb` or `sudo dnf install ./yarm-<version>-1.fc44.x86_64.rpm`. The [release guide](docs/release-plan.md) covers qualification, rehearsals, and checksums.
 

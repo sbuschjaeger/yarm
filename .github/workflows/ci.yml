@@ -4,7 +4,18 @@ on:
   push:
     branches: [main]
   schedule:
+    # Nightly Tier 2 verification (03:21 UTC daily)
     - cron: '21 3 * * *'
+    # Weekly full mutation score pass (Sunday 04:40 UTC)
+    - cron: '40 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      full:
+        type: boolean
+        default: false
+      mutants_full:
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       full:
@@ -12,8 +23,64 @@ on:
         default: false
 permissions:
   contents: read
+
 jobs:
-  quality:
+  tier1-verify:
+    name: Tier 1 verification (PR gate)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build Debian test environment
+        run: |
+          docker build --build-arg DISTRO=debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 --build-arg PROFILE=debian-test -t yarm-ci packaging/ci
+      - name: Run Tier 1 gates (fmt, clippy, nextest, insta, deny, ratchets, diff mutants)
+        run: |
+          mkdir -p "$RUNNER_TEMP/yarm-home"
+          docker run --rm --shm-size=1g --user "$(id -u):$(id -g)" -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
+            -v "$PWD:/work" -v "$RUNNER_TEMP/yarm-home:/home/ci" -e HOME=/home/ci -e CARGO_PROFILE_DEV_DEBUG=0 \
+            -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_INCREMENTAL=0 yarm-ci packaging/ci/test.sh tier1 2>&1 | tee "$RUNNER_TEMP/tier1.log"
+        shell: bash
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: tier1-evidence
+          path: |
+            ${{ runner.temp }}/tier1.log
+            ${{ runner.temp }}/yarm-home/evidence/
+
+  ui-verify:
+    name: GTK4 UI verification & screenshots
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build Debian test environment
+        run: |
+          docker build --build-arg DISTRO=debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 --build-arg PROFILE=debian-test -t yarm-ci packaging/ci
+      - name: Run deterministic UI screenshot gate and disposable-Synapse E2E flow
+        run: |
+          mkdir -p "$RUNNER_TEMP/yarm-home"
+          docker run --rm --shm-size=1g --user "$(id -u):$(id -g)" -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
+            -v "$PWD:/work" -v "$RUNNER_TEMP/yarm-home:/home/ci" -e HOME=/home/ci -e CARGO_PROFILE_DEV_DEBUG=0 \
+            -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_INCREMENTAL=0 yarm-ci packaging/ci/test.sh ui 2>&1 | tee "$RUNNER_TEMP/ui.log"
+        shell: bash
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: ui-evidence
+          path: |
+            ${{ runner.temp }}/ui.log
+            ${{ runner.temp }}/yarm-home/evidence/
+
+  tier2-nightly:
+    name: Tier 2 verification (nightly / full)
+    if: inputs.full || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -23,19 +90,77 @@ jobs:
       - name: Build Debian test environment
         run: |
           docker build --build-arg DISTRO=debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 --build-arg PROFILE=debian-test -t yarm-ci packaging/ci
-      - name: Run checks and disposable-server tests
-        env:
-          SUITE: ${{ (inputs.full || github.event_name == 'schedule') && 'full' || 'pr' }}
+      - name: Run Tier 2 property tests, full disposable-server suite, restart and MAS OAuth
         run: |
           mkdir -p "$RUNNER_TEMP/yarm-home"
           docker run --rm --shm-size=1g --user "$(id -u):$(id -g)" -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
             -v "$PWD:/work" -v "$RUNNER_TEMP/yarm-home:/home/ci" -e HOME=/home/ci -e CARGO_PROFILE_DEV_DEBUG=0 \
-            -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_INCREMENTAL=0 yarm-ci packaging/ci/test.sh "$SUITE" 2>&1 | tee "$RUNNER_TEMP/yarm-ci.log"
+            -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_INCREMENTAL=0 yarm-ci packaging/ci/test.sh tier2 2>&1 | tee "$RUNNER_TEMP/tier2.log"
         shell: bash
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: failure()
+        if: always()
         with:
-          name: quality-log
+          name: tier2-evidence
           path: |
-            ${{ runner.temp }}/yarm-ci.log
+            ${{ runner.temp }}/tier2.log
+            ${{ runner.temp }}/yarm-home/evidence/
+
+  tier2-kani-and-fuzz:
+    name: Tier 2 formal proofs (Kani) and fuzzing
+    if: inputs.full || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential cmake perl pkgconf libsqlite3-dev libglib2.0-dev libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libspelling-1-dev
+      - name: Run Kani formal verification harnesses
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+          cargo kani --locked --lib 2>&1 | tee "$RUNNER_TEMP/kani.log"
+      - name: Run time-boxed cargo-fuzz targets (60s each)
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install --locked cargo-fuzz
+          for target in fuzz_formatting_markup fuzz_formatting_plain fuzz_search_highlight fuzz_image_decode; do
+            cargo +nightly fuzz run "$target" -- -max_total_time=60 2>&1 | tee "$RUNNER_TEMP/${target}.log"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: kani-fuzz-evidence
+          path: |
+            ${{ runner.temp }}/kani.log
+            ${{ runner.temp }}/fuzz_*.log
+
+  tier2-weekly-mutants:
+    name: Tier 2 weekly full mutation score
+    if: inputs.mutants_full || (github.event_name == 'schedule' && github.event.schedule == '40 4 * * 0')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build Debian test environment
+        run: |
+          docker build --build-arg DISTRO=debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 --build-arg PROFILE=debian-test -t yarm-ci packaging/ci
+      - name: Run full mutation testing pass
+        run: |
+          mkdir -p "$RUNNER_TEMP/yarm-home"
+          docker run --rm --shm-size=1g --user "$(id -u):$(id -g)" -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
+            -v "$PWD:/work" -v "$RUNNER_TEMP/yarm-home:/home/ci" -e HOME=/home/ci -e CARGO_PROFILE_DEV_DEBUG=0 \
+            -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_INCREMENTAL=0 yarm-ci packaging/ci/test.sh mutants 2>&1 | tee "$RUNNER_TEMP/mutants-full.log"
+        shell: bash
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: weekly-mutation-score
+          path: |
+            ${{ runner.temp }}/mutants-full.log
             ${{ runner.temp }}/yarm-home/evidence/

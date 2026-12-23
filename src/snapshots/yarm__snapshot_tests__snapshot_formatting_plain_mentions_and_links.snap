@@ -1,0 +1,5 @@
+---
+source: src/snapshot_tests.rs
+expression: "formatting::plain(input)"
+---
+Hey <b><u>@room</u></b> and <b><u>@alice:example.org</u></b>, check <b><u>#announcements</u></b>. Links: (<a href="https://example.org/path(1)">https://example.org/path(1)</a>), <a href="matrix:r/yarm:example.org">matrix:r/yarm:example.org</a>, and keep email user@example.org plain &amp; escaped &lt;tag&gt;.

@@ -1,0 +1,45 @@
+[package]
+name = "yarm-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.yarm]
+path = ".."
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "fuzz_formatting_markup"
+path = "fuzz_targets/fuzz_formatting_markup.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_formatting_plain"
+path = "fuzz_targets/fuzz_formatting_plain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_search_highlight"
+path = "fuzz_targets/fuzz_search_highlight.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_image_decode"
+path = "fuzz_targets/fuzz_image_decode.rs"
+test = false
+doc = false
+bench = false

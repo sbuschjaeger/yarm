@@ -1,0 +1,9 @@
+---
+source: src/snapshot_tests.rs
+expression: rendered
+---
+[
+  "Meeting with Matthias Feurer about <b>Prüfung</b> &amp; &lt;GTK&gt;",
+  "Alpha beta <b>gamma</b> delta",
+  "No match at all &lt;script&gt;&amp;&quot;&apos;"
+]

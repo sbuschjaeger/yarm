@@ -1,0 +1,17 @@
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 2 }
+retries = 0
+status-level = "pass"
+final-status-level = "all"
+
+[profile.ci]
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 2 }
+retries = 0
+status-level = "pass"
+final-status-level = "all"
+
+[profile.ci.junit]
+path = "junit.xml"
+report-name = "yarm-unit-tests"

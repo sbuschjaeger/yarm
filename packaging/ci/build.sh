@@ -27,8 +27,8 @@ case $1 in
         rpmlint "$pkg"
         cp "$pkg" "$out/"
         mkdir -p target/release
-        (cd "$top" && rpm2cpio "$pkg" | cpio -id --quiet ./usr/bin/matrix-native-dev)
-        cp "$top/usr/bin/matrix-native-dev" target/release/matrix-native-dev
+        (cd "$top" && rpm2cpio "$pkg" | cpio -id --quiet ./usr/bin/yarm)
+        cp "$top/usr/bin/yarm" target/release/yarm
         ;;
     *) exit 2 ;;
 esac

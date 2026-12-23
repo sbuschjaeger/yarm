@@ -1,0 +1,14 @@
+---
+source: src/snapshot_tests.rs
+expression: "formatting::markup(html)"
+---
+<span size="xx-large" weight="bold">Quarterly Release Plan</span>
+See <a href="https://example.org/docs?a=1&amp;b=2">release notes</a> and ping <b><u>@alice:example.org</u></b> or <b><u>#ops</u></b>.
+▏ Keep idle CPU low.
+<tt><b>Area</b> │ <b>Owner</b>
+Sync │ Ada
+UI   │ Lin
+</tt>
+• Verify <b>dark</b> &amp; <i>light</i> themes
+• Run <tt>just verify</tt>
+blockedFollow-up text

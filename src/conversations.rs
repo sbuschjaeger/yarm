@@ -614,5 +614,5 @@ pub(super) fn install(
 }
 
 pub(super) fn is_matrix_link(url: &str) -> bool {
-    permalink(url).is_some()
+    yarm::verify::is_matrix_link(url)
 }

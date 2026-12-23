@@ -1,16 +1,8 @@
 use crate::{State, backend::Failure};
 use gtk::{glib, prelude::*};
 use matrix_sdk::{
-    RoomMemberships,
-    notification_settings::RoomNotificationMode as Mode,
-    ruma::{
-        MatrixToUri,
-        events::{
-            Mentions,
-            room::message::{MessageType, RoomMessageEventContent},
-        },
-        matrix_uri::MatrixId,
-    },
+    RoomMemberships, notification_settings::RoomNotificationMode as Mode,
+    ruma::events::room::message::RoomMessageEventContent,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -20,41 +12,7 @@ use std::{
 use tokio::runtime::Runtime;
 
 pub fn message(text: &str) -> RoomMessageEventContent {
-    let msg = RoomMessageEventContent::text_markdown(text);
-    let mut mentions = Mentions::new();
-    if let MessageType::Text(t) = &msg.msgtype
-        && let Some(f) = &t.formatted
-    {
-        fn visit(node: ruma_html::NodeRef, mentions: &mut Mentions) {
-            if let Some(el) = node.as_element() {
-                if matches!(
-                    el.name.local.as_ref(),
-                    "code" | "pre" | "blockquote" | "mx-reply"
-                ) {
-                    return;
-                }
-                if el.name.local.as_ref() == "a"
-                    && let Some(uri) = el
-                        .attrs
-                        .borrow()
-                        .iter()
-                        .find(|a| a.name.local.as_ref() == "href")
-                        .and_then(|a| MatrixToUri::parse(&a.value).ok())
-                    && let MatrixId::User(id) = uri.id()
-                {
-                    mentions.user_ids.insert(id.clone());
-                }
-            }
-            for child in node.children() {
-                visit(child, mentions);
-            }
-        }
-        let tree = ruma_html::Html::parse(&f.body);
-        for node in tree.children() {
-            visit(node, &mut mentions);
-        }
-    }
-    msg.add_mentions(mentions)
+    yarm::verify::markdown_message(text)
 }
 
 pub fn rooms(

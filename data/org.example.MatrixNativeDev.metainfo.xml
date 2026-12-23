@@ -14,5 +14,5 @@
       <description><p>Rooms load three days of recent history and stay live when opened from notifications. Select several conversations to move them together. Hover over reactions to see who reacted, or click to join in.</p></description>
     </release>
   </releases>
-  <provides><binary>matrix-native-dev</binary></provides>
+  <provides><binary>yarm</binary></provides>
 </component>

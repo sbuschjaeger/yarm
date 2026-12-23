@@ -1,0 +1,29 @@
+---
+source: src/snapshot_tests.rs
+expression: saved
+---
+{
+  "tabs": [
+    "!room:example.org"
+  ],
+  "active": "!room:example.org",
+  "activity": {
+    "!room:example.org": 1700000000000
+  },
+  "selected_at": 1700000001,
+  "drafts": {
+    "!room:example.org": "Draft message"
+  },
+  "anchors": {
+    "!room:example.org": "$event1:example.org"
+  },
+  "thread_drafts": {
+    "!room:example.org": {
+      "$event1:example.org": "Thread reply draft"
+    }
+  },
+  "thread": [
+    "!room:example.org",
+    "$event1:example.org"
+  ]
+}

@@ -1,6 +1,19 @@
 # Working on YARM
 
-YARM is a native GTK Matrix client. Prioritize a responsive chat window, low idle CPU and bounded memory as accounts and rooms accumulate. Favor the simplest maintainable implementation that meets those goals. Start with the [README](README.md) for build dependencies, the [usage guide](docs/usage.md) for user-visible behavior and the [acceptance checklist](todo.md) for open work and measured baselines.
+YARM is a native GTK Matrix client. Prioritize a responsive chat window, low idle CPU and bounded memory as accounts and rooms accumulate. Favor the simplest maintainable implementation that meets those goals. Start with the [README](README.md) for build dependencies, the [usage guide](docs/usage.md) for user-visible behavior, the [feature map](docs/feature-map.md) for UI selectors and flows, the [verification plan](docs/verification-plan.md) for all verification gates, and the [acceptance checklist](todo.md) for open work and measured baselines.
+
+## Mandatory verification rules
+
+- **A change is done only when `just verify` passes** (or `make verify`, which runs the same Tier 1 gates as CI).
+- **Never delete, `#[ignore]`, or weaken a failing test, and never edit a snapshot or UI baseline to make a test pass**, without saying so explicitly in the PR description and explaining why.
+- **Never add `#[allow(...)]` without a `reason = "..."`, and never raise a ratchet baseline** under `scripts/ratchets/baselines/`. Lowering a baseline after removing violations is encouraged.
+- **New behavior needs a test that fails without the change:** show the failing run before the fix and the passing run after.
+- **For UI changes, run `scripts/verify-ui.sh` and attach the screenshots** (and diff images if baselines were updated with `--update-baselines`).
+- **Every PR description must include:**
+  - Commands run and their results (`just verify`, `scripts/verify-ui.sh`, etc.)
+  - Mutation testing results for the diff (`cargo mutants --in-diff` / `scripts/check-mutants-diff.sh`, plus any entry added to `.cargo/mutants-exceptions.md`)
+  - Snapshot diffs (`insta`) and UI screenshot diffs, if any
+  - A plain-English list of the invariants that the new tests check (written for a reviewer who reads C/C++ and Python rather than Rust)
 
 ## Repository map
 
@@ -10,16 +23,20 @@ YARM is a native GTK Matrix client. Prioritize a responsive chat window, low idl
 | Accounts, keys or restored state | [src/accounts.rs](src/accounts.rs) handles account UI, [recovery.rs](src/accounts/recovery.rs) handles recovery UI, [src/verification.rs](src/verification.rs) handles verification, [src/session.rs](src/session.rs) owns session storage and [src/resume.rs](src/resume.rs) persists workspace state. Preserve account scoping when two identities share a room. |
 | Room navigation and discovery | [src/sidebar.rs](src/sidebar.rs) owns groups, ordering and the room list. [src/chats.rs](src/chats.rs) owns tabs. [src/search.rs](src/search.rs) handles the switcher. [src/conversations.rs](src/conversations.rs) and its [directory module](src/conversations/directory.rs) handle room and people workflows. |
 | Messages and composition | [src/timeline_view.rs](src/timeline_view.rs) renders rows, [selection.rs](src/timeline_view/selection.rs) handles cross-message selection and [src/thread_view.rs](src/thread_view.rs) owns the thread pane. See [src/actions.rs](src/actions.rs) for message actions, [src/editor.rs](src/editor.rs) for the composer, [src/formatting.rs](src/formatting.rs) for markup and [src/media.rs](src/media.rs) for transfers. |
-| Desktop or appearance | [src/desktop.rs](src/desktop.rs), [data/tray.py](data/tray.py) and [src/attention.rs](src/attention.rs) cover desktop integration and notifications. [src/appearance.rs](src/appearance.rs) and the CSS in [data](data) control appearance. The launcher, activation service and metainfo are also in that directory. Preserve the existing application ID across upgrades. |
+| Pure core logic & verification harnesses | [src/verify.rs](src/verify.rs) and [src/lib.rs](src/lib.rs) host pure, UI-free logic shared by the binary, [src/snapshot_tests.rs](src/snapshot_tests.rs), [src/property_tests.rs](src/property_tests.rs), `fuzz/`, and `#[cfg(kani)]` proofs. |
+| Desktop or appearance | [src/desktop.rs](src/desktop.rs), [data/tray.py](data/tray.py) and [src/attention.rs](src/attention.rs) cover desktop integration and notifications. [src/appearance.rs](src/appearance.rs) and the CSS in [data](data) control appearance. The launcher, activation service and metainfo are also in that directory. Preserve the existing application ID (`org.example.MatrixNativeDev`) across upgrades. |
 | Building and distributing | The [Makefile](Makefile) owns build and install paths. [build.rs](build.rs) embeds the icon. [packaging/flatpak.sh](packaging/flatpak.sh) builds the development bundle. The [Linux release plan](docs/release-plan.md) maps the GitHub workflows, Debian and RPM builds, package smoke tests and source installer. |
-| Test coverage | [src/gui_tests.rs](src/gui_tests.rs) exercises the real GTK interface. [src/backend/tests.rs](src/backend/tests.rs) and tests alongside the modules cover backend and unit behavior. [tests/local_synapse.py](tests/local_synapse.py) provisions the disposable homeserver, [tests/local_mas.py](tests/local_mas.py) handles the OAuth fixture and [tests/compositor.py](tests/compositor.py) drives pointer and keyboard input. |
+| Verification & test coverage | [Justfile](Justfile) runs Tier 1 (`just verify`) and Tier 2 (`just verify-full`). [scripts/ratchets/](scripts/ratchets/) enforces static and strict-Clippy ratchets. [scripts/verify-ui.sh](scripts/verify-ui.sh) runs deterministic GTK4 screenshot checks. [src/gui_tests.rs](src/gui_tests.rs) exercises the real GTK interface with [tests/local_synapse.py](tests/local_synapse.py), [tests/local_mas.py](tests/local_mas.py), and [tests/compositor.py](tests/compositor.py). |
 
 ## Commands from the repository root
 
 | Task | Command |
 | --- | --- |
 | Build and run a checkout | `cargo run --locked` |
-| Format check, all-target compile, Clippy and unit tests | `make test` |
+| Install pinned verification CLI tools locally | `packaging/ci/tools.sh ~/.local/bin lint && packaging/ci/tools.sh ~/.local/bin verify` |
+| Run all Tier 1 verification gates (matches PR CI) | `just verify` (or `make verify`) |
+| Run deterministic GTK4 UI screenshot verification | `scripts/verify-ui.sh` (add `--update-baselines` only for intentional UI changes) |
+| Run Tier 2 thorough verification | `just verify-full` (or `make verify-full`) |
 | Explore the GUI with sample accounts and messages | `./tests/run-demo.sh` |
 | Test a GUI change with disposable Synapse and headless Mutter | `MATRIX_TEST_HEADLESS=1 tests/run-local.sh gui_tests::native_send_and_history --nocapture` |
 | Run all ignored interoperability tests with the fixture | `MATRIX_TEST_HEADLESS=1 tests/run-local.sh --nocapture` |

@@ -58,4 +58,4 @@ parent=$prefix
 while [[ ! -e $parent ]]; do parent=$(dirname -- "$parent"); done
 [[ -d $parent && -w $parent ]] || { echo "Prefix is not writable: $prefix" >&2; exit 1; }
 make install PREFIX="$prefix"
-printf 'Installed %s/bin/matrix-native-dev\nLauncher: %s/share/applications/org.example.MatrixNativeDev.desktop\n' "$prefix" "$prefix"
+printf 'Installed %s/bin/yarm\nLauncher: %s/share/applications/org.example.MatrixNativeDev.desktop\n' "$prefix" "$prefix"

@@ -106,7 +106,7 @@ impl Workspace {
             if *dirty {
                 match file.save(s) {
                     Ok(()) => *dirty = false,
-                    Err(e) => glib::g_warning!("matrix-native", "Cannot save workspace: {e}"),
+                    Err(e) => glib::g_warning!("yarm", "Cannot save workspace: {e}"),
                 }
             }
         }

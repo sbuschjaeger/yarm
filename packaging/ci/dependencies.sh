@@ -7,7 +7,7 @@ case $1 in
         apt-get update -qq
         packages=(build-essential cmake perl pkgconf libsqlite3-dev libglib2.0-dev libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libspelling-1-dev git ca-certificates curl python3 debhelper lintian)
         if [[ $1 == debian-test ]]; then
-            packages+=(desktop-file-utils appstream clang mutter dbus-daemon gnome-keyring libsecret-tools python3-gi gir1.2-gtk-4.0 postgresql xdg-utils openssl hunspell-en-us libgl1-mesa-dri xvfb xauth openbox)
+            packages+=(desktop-file-utils appstream clang mutter dbus-daemon gnome-keyring libsecret-tools python3-gi python3-pil gir1.2-gtk-4.0 postgresql xdg-utils openssl hunspell-en-us libgl1-mesa-dri xvfb xauth openbox)
         fi
         apt-get install -y --no-install-recommends "${packages[@]}"
         ;;

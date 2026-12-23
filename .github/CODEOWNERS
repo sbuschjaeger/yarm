@@ -1,0 +1,18 @@
+# Verification gates, baselines, and agent rules require maintainer review.
+/tests/                       @sbuschjaeger
+**/snapshots/                 @sbuschjaeger
+/proptest-regressions/        @sbuschjaeger
+/tests/ui-baselines/          @sbuschjaeger
+/Cargo.toml                   @sbuschjaeger
+/Cargo.lock                   @sbuschjaeger
+/rust-toolchain.toml          @sbuschjaeger
+/deny.toml                    @sbuschjaeger
+/.cargo/                      @sbuschjaeger
+/.config/                     @sbuschjaeger
+/scripts/ratchets/            @sbuschjaeger
+/scripts/verify-ui.sh         @sbuschjaeger
+/scripts/compare_screenshots.py @sbuschjaeger
+/scripts/check-mutants-diff.sh  @sbuschjaeger
+/Justfile                     @sbuschjaeger
+/.github/workflows/           @sbuschjaeger
+/AGENTS.md                    @sbuschjaeger

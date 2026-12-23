@@ -41,21 +41,7 @@ impl Service {
     }
 }
 
-fn char_offset(text: &str, utf16: usize) -> Option<i32> {
-    let mut units = 0;
-    let mut chars = 0;
-    for ch in text.chars() {
-        if units == utf16 {
-            return Some(chars);
-        }
-        units += ch.len_utf16();
-        if units > utf16 {
-            return None;
-        }
-        chars += 1;
-    }
-    (units == utf16).then_some(chars)
-}
+use yarm::verify::char_offset;
 
 pub fn install(buffer: &sourceview5::Buffer, host: &gtk::Box, runtime: Arc<Runtime>) {
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 4);

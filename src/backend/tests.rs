@@ -14,10 +14,16 @@ fn recent_history_loads_quiet_rooms_with_old_latest_message() {
     // A quiet room with only 1 cached message older than 3 days must still paginate backwards.
     assert!(needs_recent_history(1, Some(older), cutoff, 0));
     assert!(needs_recent_history(5, Some(older), cutoff, 1));
-    // Once enough messages are loaded AND 3 days are covered, stop.
+    // Once enough messages are loaded AND 3 days are covered (including exactly at the cutoff), stop.
     assert!(!needs_recent_history(
         MIN_INITIAL_MESSAGES,
         Some(older),
+        cutoff,
+        1
+    ));
+    assert!(!needs_recent_history(
+        MIN_INITIAL_MESSAGES,
+        Some(cutoff),
         cutoff,
         1
     ));

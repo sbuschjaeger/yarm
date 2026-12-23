@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build the development bundle against the GNOME runtime. Run from the repository root.
 set -euo pipefail
-out=${1:-target/matrix-native-dev.flatpak}
+out=${1:-target/yarm.flatpak}
 mkdir -p "$(dirname "$out")"
 out=$(realpath -m "$out")
 work=$(mktemp -d)
@@ -28,6 +28,6 @@ flatpak build --bind-mount="/run/build/source=$source_dir" --bind-mount="/run/bu
     meson install -C libspelling-build
     make install PREFIX=/app
 '
-flatpak build-finish --command=matrix-native-dev --share=network --share=ipc --socket=wayland --socket=fallback-x11 --talk-name=org.freedesktop.secrets "$work/app"
+flatpak build-finish --command=yarm --share=network --share=ipc --socket=wayland --socket=fallback-x11 --talk-name=org.freedesktop.secrets "$work/app"
 flatpak build-export "$work/repo" "$work/app"
 flatpak build-bundle "$work/repo" "$out" "$id"

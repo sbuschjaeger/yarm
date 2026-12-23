@@ -1,0 +1,18 @@
+# Configuration for cargo-mutants (diff-scoped in Tier 1, full weekly in Tier 2).
+# Set test_workspace = true for binary crate test discovery.
+test_workspace = true
+test_tool = "nextest"
+cap_lints = false
+minimum_test_timeout = 30
+additional_cargo_test_args = ["--locked", "--all-features"]
+
+# Exclude test-only modules from being mutated.
+exclude_globs = [
+    "src/gui_tests.rs",
+    "src/gui_tests/**",
+    "src/backend/tests.rs",
+    "src/snapshot_tests.rs",
+    "src/property_tests.rs",
+    "examples/**",
+    "fuzz/**",
+]

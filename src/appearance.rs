@@ -11,13 +11,7 @@ const SPEAKER_NAMES_LIGHT: [&str; 8] = [
     "#1a5fb4", "#0f6b5e", "#6e2689", "#9c4a08", "#94264e", "#386b1d", "#4c3a94", "#0e677d",
 ];
 
-pub fn speaker_index(sender: &str) -> usize {
-    sender
-        .as_bytes()
-        .iter()
-        .fold(0usize, |n, &b| n.wrapping_mul(31).wrapping_add(b as usize))
-        % SPEAKERS.len()
-}
+pub use yarm::verify::speaker_index;
 
 fn readable_name_color(color: &gtk::gdk::RGBA, dark: bool) -> String {
     fn linear(channel: f32) -> f32 {
@@ -133,7 +127,7 @@ fn bubble_colors(window: &gtk::ApplicationWindow, group: &adw::PreferencesGroup)
             if let Err(e) = std::fs::create_dir_all(path.parent().unwrap())
                 .and_then(|_| std::fs::write(&path, picker.rgba().to_string()))
             {
-                glib::g_warning!("matrix-native", "Could not save bubble color: {e}");
+                glib::g_warning!("yarm", "Could not save bubble color: {e}");
             }
         }
     ));
@@ -175,7 +169,7 @@ fn layout_switch(
             if let Err(e) = std::fs::create_dir_all(path.parent().unwrap())
                 .and_then(|_| std::fs::write(&path, row.is_active().to_string()))
             {
-                glib::g_warning!("matrix-native", "Could not save layout preference: {e}");
+                glib::g_warning!("yarm", "Could not save layout preference: {e}");
             }
         }
     ));
@@ -283,7 +277,7 @@ pub fn install(
         if let Err(e) = std::fs::create_dir_all(theme_file.parent().unwrap())
             .and_then(|_| std::fs::write(&theme_file, s.selected().to_string()))
         {
-            glib::g_warning!("matrix-native", "Cannot save appearance: {e}");
+            glib::g_warning!("yarm", "Cannot save appearance: {e}");
         }
     });
     let row = adw::ActionRow::builder().title("Font family").build();

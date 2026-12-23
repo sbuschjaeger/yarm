@@ -1,0 +1,22 @@
+{
+  "preferences-accounts.png": {
+    "height": 620,
+    "sha256": "736558bb66b16298ddb50b1ba4aee6e2b5af983a5422fa6a1d2d944330ae5569",
+    "width": 640
+  },
+  "welcome-dark.png": {
+    "height": 640,
+    "sha256": "30973d7b4b8e8b5e529a95d8ad6e578e56a334bbbbdd16e02c28b45891e26406",
+    "width": 960
+  },
+  "welcome-light.png": {
+    "height": 640,
+    "sha256": "db30a180d152da5bef42affd6e765036ece8e883a528f944418f422dc0c45f08",
+    "width": 960
+  },
+  "welcome-narrow.png": {
+    "height": 640,
+    "sha256": "570c8fef537366d29b0a7981c9dbde4e39988ea3f26e0b0510890861a3ba3065",
+    "width": 520
+  }
+}

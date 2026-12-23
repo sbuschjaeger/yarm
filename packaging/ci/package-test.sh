@@ -55,7 +55,7 @@ PY
 install_pkg "${pkg[0]}"
 appstreamcli validate --no-net "/usr/share/metainfo/$id.metainfo.xml"
 test -s "/usr/share/icons/hicolor/scalable/apps/$id.svg"
-if ldd /usr/bin/matrix-native-dev | grep 'not found' >/dev/null; then exit 1; fi
+if ldd /usr/bin/yarm | grep 'not found' >/dev/null; then exit 1; fi
 launch
 case $target in
     debian13) apt-get install -y --no-install-recommends python3-gi gir1.2-atspi-2.0 at-spi2-core gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 ;;
@@ -63,7 +63,7 @@ case $target in
 esac
 CHECK_TRAY=1 GTK_A11Y=atspi launch
 remove_pkg
-test ! -e /usr/bin/matrix-native-dev
+test ! -e /usr/bin/yarm
 for path in "applications/$id.desktop" "dbus-1/services/$id.service" "metainfo/$id.metainfo.xml" "icons/hicolor/scalable/apps/$id.svg" "icons/hicolor/256x256/apps/$id.png" "licenses/$id/LICENSE"; do
     test ! -e "/usr/share/$path"
 done

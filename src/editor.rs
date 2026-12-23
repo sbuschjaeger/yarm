@@ -4,18 +4,7 @@ use std::{
     rc::Rc,
 };
 
-fn token(text: &str) -> Option<&str> {
-    let active = text.split_whitespace().next_back()?;
-    if !text.ends_with(active) {
-        return None;
-    }
-    let prefix = active.strip_prefix(':')?;
-    (!prefix.is_empty()
-        && prefix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-    .then_some(prefix)
-}
+use yarm::verify::emoji_token as token;
 
 pub fn configure(
     view: &sourceview5::View,

@@ -233,25 +233,7 @@ impl Row {
         }
     }
 }
-fn changed_runs(
-    range: std::ops::Range<usize>,
-    unchanged: impl Fn(usize) -> bool,
-    mut replace: impl FnMut(std::ops::Range<usize>),
-) {
-    let end = range.end;
-    let mut start = range.start;
-    for i in range {
-        if unchanged(i) {
-            if start < i {
-                replace(start..i);
-            }
-            start = i + 1;
-        }
-    }
-    if start < end {
-        replace(start..end);
-    }
-}
+use yarm::verify::changed_runs;
 
 #[cfg(test)]
 #[test]
@@ -387,6 +369,7 @@ pub(super) fn install(
             "preferences-system-symbolic",
             "win.preferences",
         ),
+        ("Logs…", "utilities-terminal-symbolic", "win.logs"),
         ("About YARM", "help-about-symbolic", "win.about"),
     ] {
         let contents = gtk::Box::new(gtk::Orientation::Horizontal, 8);

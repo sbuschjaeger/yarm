@@ -9,13 +9,14 @@ use matrix_sdk_ui::timeline::TimelineItem;
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
-    io::Cursor,
     rc::Rc,
     sync::Arc,
 };
 use tokio::{runtime::Runtime, sync::Semaphore};
 
 mod selection;
+
+type CachedBlocks = Option<((bool, bool), Vec<yarm::formatting::Block>)>;
 
 struct Row {
     day: Option<String>,
@@ -25,6 +26,7 @@ struct Row {
     timeline: std::sync::Weak<matrix_sdk_ui::timeline::Timeline>,
     room: Room,
     rendered: RefCell<Option<((bool, bool), String)>>,
+    rendered_blocks: RefCell<CachedBlocks>,
 }
 impl Row {
     fn render(&self, label: &gtk::Label) {
@@ -39,6 +41,99 @@ impl Row {
             }
         };
         label.set_markup(markup);
+    }
+
+    fn render_into(&self, label: &gtk::Label, blocks_box: &gtk::Box, item: &gtk::ListItem) {
+        let Some(event) = self.item.as_event() else {
+            return;
+        };
+        let style = adw::StyleManager::default();
+        let theme = (style.is_dark(), style.is_high_contrast());
+        let mut cache = self.rendered_blocks.borrow_mut();
+        let blocks = match cache.as_ref() {
+            Some((cached_theme, parts)) if *cached_theme == theme => parts.as_slice(),
+            _ => {
+                let parts = actions::render_blocks(event, self.continuation);
+                cache.insert((theme, parts)).1.as_slice()
+            }
+        };
+        let has_code = blocks
+            .iter()
+            .any(|b| matches!(b, yarm::formatting::Block::Code(_)));
+        if !has_code {
+            while let Some(child) = blocks_box.first_child() {
+                blocks_box.remove(&child);
+            }
+            blocks_box.set_visible(false);
+            label.set_visible(true);
+            self.render(label);
+            return;
+        }
+        label.set_visible(false);
+        while let Some(child) = blocks_box.first_child() {
+            blocks_box.remove(&child);
+        }
+        for block in blocks {
+            match block {
+                yarm::formatting::Block::Text(markup) => {
+                    let part = gtk::Label::builder()
+                        .hexpand(true)
+                        .wrap_mode(gtk::pango::WrapMode::WordChar)
+                        .wrap(true)
+                        .xalign(0.)
+                        .selectable(true)
+                        .css_classes(["message-body"])
+                        .build();
+                    part.set_markup(markup);
+                    part.connect_activate_link(glib::clone!(
+                        #[weak]
+                        item,
+                        #[upgrade_or]
+                        glib::Propagation::Stop,
+                        move |widget, url| {
+                            if crate::conversations::is_matrix_link(url) {
+                                if let Some(obj) =
+                                    item.item().and_downcast::<glib::BoxedAnyObject>()
+                                {
+                                    let row = obj.borrow::<Row>();
+                                    let Some(owner) =
+                                        row.room.client().user_id().map(ToString::to_string)
+                                    else {
+                                        return glib::Propagation::Stop;
+                                    };
+                                    drop(row);
+                                    let _ = widget.activate_action(
+                                        "win.matrix-link",
+                                        Some(&(owner, url).to_variant()),
+                                    );
+                                }
+                                glib::Propagation::Stop
+                            } else {
+                                glib::Propagation::Proceed
+                            }
+                        }
+                    ));
+                    blocks_box.append(&part);
+                }
+                yarm::formatting::Block::Code(markup) => {
+                    let code = gtk::Label::builder()
+                        .hexpand(true)
+                        .wrap_mode(gtk::pango::WrapMode::WordChar)
+                        .wrap(true)
+                        .xalign(0.)
+                        .selectable(true)
+                        .css_classes(["code-block-text"])
+                        .build();
+                    code.set_markup(markup);
+                    let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                    frame.set_hexpand(true);
+                    frame.add_css_class("code-block");
+                    frame.append(&code);
+                    blocks_box.append(&frame);
+                }
+            }
+        }
+        blocks_box.set_visible(true);
     }
 }
 
@@ -58,6 +153,7 @@ struct RowWidgets {
     reply_quote: gtk::Button,
     reply_label: gtk::Label,
     label: gtk::Label,
+    blocks: gtk::Box,
     save: gtk::Button,
     receipts: gtk::MenuButton,
     picture: gtk::Picture,
@@ -166,21 +262,7 @@ pub(super) fn mentions_user(object: &glib::BoxedAnyObject, id: &str) -> bool {
         .is_some_and(|m| m.user_ids.iter().any(|u| u.as_str() == id))
 }
 pub(super) fn decode(data: Vec<u8>, edge: u32) -> Result<image::RgbaImage, Failure> {
-    if data.len() > 32 * 1024 * 1024 {
-        return Err("Image exceeds size limit".into());
-    }
-    let reader = || image::ImageReader::new(Cursor::new(&data)).with_guessed_format();
-    let (w, h) = reader()?.into_dimensions()?;
-    if u64::from(w) * u64::from(h) > 16_000_000 {
-        return Err("Image exceeds pixel limit".into());
-    }
-    let mut reader = reader()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(100 * 1024 * 1024);
-    reader.limits(limits);
-    Ok(reader.decode()?.thumbnail(edge, edge).to_rgba8())
+    yarm::verify::decode_image(&data, edge)
 }
 pub(super) fn texture(pixels: image::RgbaImage) -> gdk::MemoryTexture {
     let (w, h) = pixels.dimensions();
@@ -315,14 +397,19 @@ pub fn new(
                 .selectable(true)
                 .css_classes(["message-body"])
                 .build();
+            let blocks = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            blocks.set_hexpand(true);
+            blocks.set_visible(false);
             let refresh = glib::clone!(
                 #[weak]
                 item,
                 #[weak]
                 label,
+                #[weak]
+                blocks,
                 move |_: &adw::StyleManager| {
                     if let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() {
-                        obj.borrow::<Row>().render(&label);
+                        obj.borrow::<Row>().render_into(&label, &blocks, &item);
                     }
                 }
             );
@@ -388,6 +475,7 @@ pub fn new(
             content.append(&meta);
             content.append(&reply_quote);
             content.append(&label);
+            content.append(&blocks);
 
             let card = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             card.set_hexpand(true);
@@ -474,25 +562,22 @@ pub fn new(
                         return;
                     };
                     let row = obj.borrow::<Row>();
-                    let Some((source, true)) = row.item.as_event().and_then(actions::attachment)
-                    else {
+                    let Some(event) = row.item.as_event() else {
+                        return;
+                    };
+                    let Some((source, true)) = actions::attachment(event) else {
                         return;
                     };
                     let Some(window) = button.root().and_downcast::<gtk::Window>() else {
                         return;
                     };
-                    let toast = button
-                        .ancestor(adw::ToastOverlay::static_type())
-                        .and_downcast::<adw::ToastOverlay>();
+                    let name = event
+                        .content()
+                        .as_message()
+                        .map_or_else(|| "image".to_owned(), |m| m.body().to_owned());
                     let room = row.room.clone();
-                    let runtime = runtime.clone();
-                    glib::spawn_future_local(async move {
-                        if let Err(e) = view_image(room, source, runtime, &window).await
-                            && let Some(toast) = toast
-                        {
-                            toast.add_toast(adw::Toast::new(&e.to_string()));
-                        }
-                    });
+                    drop(row);
+                    view_image(&room, source, &name, &runtime, &window);
                 }
             ));
             picture
@@ -588,6 +673,7 @@ pub fn new(
                     reply_quote,
                     reply_label,
                     label,
+                    blocks,
                     save,
                     receipts,
                     picture,
@@ -731,7 +817,7 @@ pub fn new(
             w.card.remove_css_class("attachment-card");
         }
         w.save.set_visible(attach.is_some());
-        row.render(&w.label);
+        row.render_into(&w.label, &w.blocks, item);
         bound.bind(item, &w.label);
         let reactions = event.reactions();
         w.reactions.set_visible(!reactions.is_empty());
@@ -975,6 +1061,7 @@ pub fn update(
                 timeline: timeline.map(Arc::downgrade).unwrap_or_default(),
                 room: room.clone(),
                 rendered: RefCell::new(None),
+                rendered_blocks: RefCell::new(None),
             })
         })
         .collect();
@@ -982,35 +1069,118 @@ pub fn update(
         model.splice(start as u32, (old.len() - start - tail) as u32, &added);
     }
 }
-pub async fn view_image(
-    room: Room,
-    source: MediaSource,
-    runtime: Arc<Runtime>,
-    window: &gtk::Window,
-) -> Result<(), Failure> {
-    let pixels = runtime
-        .spawn(async move {
-            let data = crate::media::download(
-                &room.client(),
-                &MediaRequestParameters {
-                    source,
-                    format: MediaFormat::File,
-                },
-            )
-            .await?;
-            tokio::task::spawn_blocking(move || decode(data, 4096)).await?
+const MAX_CACHED_MEDIA_FILES: usize = 32;
+
+fn prune_media_cache(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            meta.is_file().then(|| (meta.modified().ok(), e.path()))
         })
-        .await??;
-    let picture = gtk::Picture::for_paintable(&texture(pixels));
-    let win = gtk::Window::builder()
-        .title("Image")
-        .transient_for(window)
-        .default_width(800)
-        .default_height(600)
-        .child(&picture)
-        .build();
-    win.present();
-    Ok(())
+        .collect();
+    if files.len() <= MAX_CACHED_MEDIA_FILES {
+        return;
+    }
+    files.sort_by_key(|(modified, _)| *modified);
+    for (_, path) in files.iter().take(files.len() - MAX_CACHED_MEDIA_FILES) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+async fn prepare_cached_image(
+    client: matrix_sdk::Client,
+    source: MediaSource,
+    name: String,
+    cache_dir: std::path::PathBuf,
+) -> Result<std::path::PathBuf, Failure> {
+    let key = serde_json::to_string(&source)?;
+    let direct_name = yarm::verify::media_cache_filename(&key, &name, None);
+    let direct_path = cache_dir.join(&direct_name);
+    if direct_path.is_file() {
+        return Ok(direct_path);
+    }
+    let prefix = direct_name.split('.').next().unwrap_or(&direct_name);
+    if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+        for entry in entries.filter_map(Result::ok) {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(prefix))
+                && entry.path().is_file()
+            {
+                return Ok(entry.path());
+            }
+        }
+    }
+    let data = crate::media::download(
+        &client,
+        &MediaRequestParameters {
+            source,
+            format: MediaFormat::File,
+        },
+    )
+    .await?;
+    let ext_hint = image::guess_format(&data)
+        .ok()
+        .and_then(|fmt| fmt.extensions_str().first().copied());
+    let file_name = yarm::verify::media_cache_filename(&key, &name, ext_hint);
+    let path = cache_dir.join(file_name);
+    tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, Failure> {
+        std::fs::create_dir_all(&cache_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        std::fs::write(&path, &data)?;
+        prune_media_cache(&cache_dir);
+        Ok(path)
+    })
+    .await?
+}
+
+pub fn view_image(
+    room: &Room,
+    source: MediaSource,
+    name: &str,
+    runtime: &Arc<Runtime>,
+    window: &gtk::Window,
+) {
+    let cache_dir = glib::user_cache_dir().join("matrix-native-dev/media");
+    let client = room.client();
+    let name = name.to_owned();
+    let toast = window
+        .child()
+        .and_then(|w| w.downcast::<adw::ToastOverlay>().ok());
+    let window = window.clone();
+    let task = runtime.spawn(prepare_cached_image(client, source, name, cache_dir));
+    glib::spawn_future_local(async move {
+        let path = match task.await {
+            Ok(Ok(path)) => path,
+            Ok(Err(e)) => {
+                if let Some(toast) = toast {
+                    toast.add_toast(adw::Toast::new(&e.to_string()));
+                }
+                return;
+            }
+            Err(e) => {
+                if let Some(toast) = toast {
+                    toast.add_toast(adw::Toast::new(&e.to_string()));
+                }
+                return;
+            }
+        };
+        let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(&path)));
+        if let Err(e) = launcher.launch_future(Some(&window)).await
+            && let Some(toast) = toast
+        {
+            toast.add_toast(adw::Toast::new(&e.to_string()));
+        }
+    });
 }
 
 #[cfg(test)]

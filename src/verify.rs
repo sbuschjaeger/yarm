@@ -327,6 +327,220 @@ pub fn markdown_message(text: &str) -> RoomMessageEventContent {
     msg.add_mentions(mentions)
 }
 
+pub const MAX_LOG_ENTRIES: usize = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogBuffer {
+    capacity: usize,
+    entries: std::collections::VecDeque<String>,
+}
+
+impl LogBuffer {
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub fn push(&mut self, timestamp: &str, level: LogLevel, message: &str) {
+        if self.capacity == 0 {
+            return;
+        }
+        let clean = message
+            .split(['\r', '\n'])
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let entry = format!("[{timestamp}] [{}] {clean}", level.label());
+        if self.entries.len() == self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn format_all(&self) -> String {
+        let mut out = String::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if index > 0 {
+                out.push('\n');
+            }
+            out.push_str(entry);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::{LogBuffer, LogLevel};
+
+    #[test]
+    fn log_buffer_formats_entries_and_enforces_capacity() {
+        let mut buf = LogBuffer::new(2);
+        assert!(buf.is_empty());
+        assert_eq!(buf.len(), 0);
+        assert_eq!(buf.format_all(), "");
+
+        buf.push("12:00:01", LogLevel::Info, "@alice:example.org: connected");
+        buf.push(
+            "12:00:02",
+            LogLevel::Warn,
+            "@alice:example.org: offline\nextra line",
+        );
+        buf.push(
+            "12:00:03",
+            LogLevel::Error,
+            "@alice:example.org: sync failed",
+        );
+
+        assert!(!buf.is_empty());
+        assert_eq!(buf.len(), 2);
+        assert_eq!(
+            buf.format_all(),
+            "[12:00:02] [WARN] @alice:example.org: offline extra line\n\
+             [12:00:03] [ERROR] @alice:example.org: sync failed"
+        );
+
+        buf.clear();
+        assert!(buf.is_empty());
+        assert_eq!(buf.format_all(), "");
+    }
+
+    #[test]
+    fn log_buffer_zero_capacity_never_stores() {
+        let mut buf = LogBuffer::new(0);
+        buf.push("12:00:00", LogLevel::Info, "ignored");
+        assert!(buf.is_empty());
+        assert_eq!(buf.len(), 0);
+    }
+}
+
+#[must_use]
+pub fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut current = error.source();
+    while let Some(source) = current {
+        let text = source.to_string();
+        if parts.last().is_none_or(|prev| prev != &text) {
+            parts.push(text);
+        }
+        current = source.source();
+    }
+    parts.join(": ")
+}
+
+#[must_use]
+pub fn media_cache_filename(key: &str, name: &str, ext_hint: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(key.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    let clean_ext = |raw: &str| {
+        let lower = raw.trim().to_ascii_lowercase();
+        (!lower.is_empty() && lower.len() <= 10 && lower.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .then_some(lower)
+    };
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(clean_ext)
+        .or_else(|| ext_hint.and_then(clean_ext))
+        .unwrap_or_else(|| "img".to_owned());
+    format!("{hex}.{ext}")
+}
+
+#[cfg(test)]
+mod media_cache_tests {
+    use super::media_cache_filename;
+
+    #[test]
+    fn media_cache_filename_sanitizes_and_uses_safe_extension() {
+        let a = media_cache_filename("mxc://example.org/abc", "../../photo.PNG", Some("jpg"));
+        let b = media_cache_filename("mxc://example.org/abc", "other.png", None);
+        assert_eq!(a, b);
+        assert!(a.ends_with(".png"));
+        assert!(!a.contains('/'));
+        assert!(!a.contains(".."));
+
+        let fallback = media_cache_filename("mxc://example.org/def", "no-extension", Some("webp"));
+        assert!(fallback.ends_with(".webp"));
+
+        let unsafe_ext = media_cache_filename("mxc://example.org/ghi", "bad.p/n", Some("bad ext"));
+        assert!(unsafe_ext.ends_with(".img"));
+    }
+
+    #[test]
+    fn format_error_chain_includes_nested_sources() {
+        #[derive(Debug)]
+        struct Nested {
+            msg: &'static str,
+            cause: Option<Box<Nested>>,
+        }
+        impl std::fmt::Display for Nested {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.msg)
+            }
+        }
+        impl std::error::Error for Nested {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.cause
+                    .as_deref()
+                    .map(|c| c as &(dyn std::error::Error + 'static))
+            }
+        }
+        let err = Nested {
+            msg: "error sending request",
+            cause: Some(Box::new(Nested {
+                msg: "dns error",
+                cause: None,
+            })),
+        };
+        assert_eq!(
+            super::format_error_chain(&err),
+            "error sending request: dns error"
+        );
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::{SPEAKER_COUNT, changed_runs, char_offset, needs_recent_history, speaker_index};

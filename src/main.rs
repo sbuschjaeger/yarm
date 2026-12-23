@@ -10,8 +10,8 @@ mod conversations;
 mod desktop;
 mod editor;
 mod emoji;
-mod formatting;
 mod grammar;
+use yarm::formatting;
 mod media;
 mod resume;
 mod search;
@@ -626,8 +626,28 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                                     })
                                     .await;
                             }
-                            Ok(Err(e)) => status.set_text(&e.to_string()),
-                            Err(e) => status.set_text(&e.to_string()),
+                            Ok(Err(e)) => {
+                                let msg = e.to_string();
+                                status.set_text(&msg);
+                                let mut tx = tx;
+                                let _ = tx
+                                    .send(Update::Log(
+                                        yarm::verify::LogLevel::Error,
+                                        format!("Sign-in failed: {msg}"),
+                                    ))
+                                    .await;
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                status.set_text(&msg);
+                                let mut tx = tx;
+                                let _ = tx
+                                    .send(Update::Log(
+                                        yarm::verify::LogLevel::Error,
+                                        format!("Sign-in task failed: {msg}"),
+                                    ))
+                                    .await;
+                            }
                         }
                         sign.set_sensitive(true);
                         browser.set_sensitive(true);
@@ -742,7 +762,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         if let Err(e) = std::fs::create_dir_all(file.parent().unwrap())
             .and_then(|_| std::fs::write(&file, w.is_active().to_string()))
         {
-            glib::g_warning!("matrix-native", "Cannot save follow preference: {e}");
+            glib::g_warning!("yarm", "Cannot save follow preference: {e}");
         }
     });
     writing.append(&follow_live);
@@ -1473,6 +1493,110 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
         move |_, _| preferences.present()
     ));
     window.add_action(&prefs_action);
+
+    let log_buffer = Rc::new(RefCell::new(yarm::verify::LogBuffer::new(
+        yarm::verify::MAX_LOG_ENTRIES,
+    )));
+    let logs_view = gtk::TextView::builder()
+        .editable(false)
+        .cursor_visible(false)
+        .monospace(true)
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .top_margin(12)
+        .bottom_margin(12)
+        .left_margin(12)
+        .right_margin(12)
+        .build();
+    logs_view.set_widget_name("logs-view");
+    let logs_scroll = gtk::ScrolledWindow::builder()
+        .child(&logs_view)
+        .vexpand(true)
+        .hexpand(true)
+        .build();
+    let logs_header = gtk::HeaderBar::new();
+    let logs_copy = gtk::Button::with_label("Copy");
+    logs_copy.set_widget_name("logs-copy");
+    let logs_clear = gtk::Button::with_label("Clear");
+    logs_clear.set_widget_name("logs-clear");
+    logs_header.pack_start(&logs_copy);
+    logs_header.pack_start(&logs_clear);
+    let logs_window = gtk::Window::builder()
+        .title("Logs")
+        .titlebar(&logs_header)
+        .transient_for(&window)
+        .hide_on_close(true)
+        .default_width(680)
+        .default_height(420)
+        .child(&logs_scroll)
+        .build();
+    logs_window.set_widget_name("logs-window");
+    let sync_logs_view = Rc::new(glib::clone!(
+        #[strong]
+        log_buffer,
+        #[strong]
+        logs_view,
+        move || {
+            let text = log_buffer.borrow().format_all();
+            let buf = logs_view.buffer();
+            if text.is_empty() {
+                buf.set_text("No log entries yet.");
+            } else {
+                buf.set_text(&text);
+                let mut end = buf.end_iter();
+                logs_view.scroll_to_iter(&mut end, 0.0, false, 0.0, 1.0);
+            }
+        }
+    ));
+    logs_copy.connect_clicked(glib::clone!(
+        #[strong]
+        log_buffer,
+        #[weak]
+        logs_window,
+        move |_| {
+            let text = log_buffer.borrow().format_all();
+            gtk::prelude::WidgetExt::clipboard(&logs_window).set_text(&text);
+        }
+    ));
+    logs_clear.connect_clicked(glib::clone!(
+        #[strong]
+        log_buffer,
+        #[strong]
+        sync_logs_view,
+        move |_| {
+            log_buffer.borrow_mut().clear();
+            sync_logs_view();
+        }
+    ));
+    let record_log = Rc::new(glib::clone!(
+        #[strong]
+        log_buffer,
+        #[strong]
+        logs_window,
+        #[strong]
+        sync_logs_view,
+        move |level: yarm::verify::LogLevel, message: &str| {
+            let timestamp = glib::DateTime::now_local()
+                .ok()
+                .and_then(|dt| dt.format("%H:%M:%S").ok())
+                .map_or_else(|| "--:--:--".to_owned(), |s| s.to_string());
+            log_buffer.borrow_mut().push(&timestamp, level, message);
+            if logs_window.is_visible() {
+                sync_logs_view();
+            }
+        }
+    ));
+    let logs_action = gtk::gio::SimpleAction::new("logs", None);
+    logs_action.connect_activate(glib::clone!(
+        #[strong]
+        logs_window,
+        #[strong]
+        sync_logs_view,
+        move |_, _| {
+            sync_logs_view();
+            logs_window.present();
+        }
+    ));
+    window.add_action(&logs_action);
     let about = gtk::gio::SimpleAction::new("about", None);
     about.connect_activate(glib::clone!(
         #[weak]
@@ -1621,6 +1745,17 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     ));
                     preferences.set_visible(false);
                     let name = account.name();
+                    record_log(
+                        yarm::verify::LogLevel::Info,
+                        &format!(
+                            "{name}: {}",
+                            if restored {
+                                "account restored"
+                            } else {
+                                "signed in"
+                            }
+                        ),
+                    );
                     let rooms = account.client.joined_rooms();
                     let mut restore_view = None;
                     if let Some(id) = account.id
@@ -1762,6 +1897,17 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     } else {
                         "Resuming account"
                     });
+                    record_log(
+                        yarm::verify::LogLevel::Info,
+                        &format!(
+                            "{name}: {}",
+                            if paused {
+                                "account paused"
+                            } else {
+                                "resuming account"
+                            }
+                        ),
+                    );
                 }
                 Update::Removed(name) => {
                     workspace.forget(&name);
@@ -1799,6 +1945,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         welcome.set_description(Some("Add a Matrix account to get started."));
                     }
                     status.set_text("Signed out");
+                    record_log(yarm::verify::LogLevel::Info, &format!("{name}: signed out"));
                 }
                 Update::TimelineStart(g, reached) => {
                     let mut s = state.borrow_mut();
@@ -1827,8 +1974,23 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                         "{account} {}",
                         if online { "connected" } else { "offline" }
                     ));
+                    if online {
+                        record_log(
+                            yarm::verify::LogLevel::Info,
+                            &format!("{account}: connected"),
+                        );
+                    } else {
+                        record_log(
+                            yarm::verify::LogLevel::Warn,
+                            &format!("{account}: offline (no connection to server)"),
+                        );
+                    }
                 }
                 Update::TimelineError(g, detail) => {
+                    record_log(
+                        yarm::verify::LogLevel::Error,
+                        &format!("Could not load room history: {detail}"),
+                    );
                     let s = state.borrow();
                     if s.generation == g {
                         let message = format!("Could not load room history: {detail}");
@@ -1841,8 +2003,12 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
                     }
                 }
                 Update::Status(msg) => {
+                    record_log(yarm::verify::LogLevel::Warn, &msg);
                     status.set_text(&msg);
                     toast.add_toast(adw::Toast::new(&msg));
+                }
+                Update::Log(level, msg) => {
+                    record_log(level, &msg);
                 }
                 Update::ReadBoundary(g, id, count) => {
                     let mut s = state.borrow_mut();
@@ -2021,3 +2187,7 @@ fn build(app: &gtk::Application, runtime: Arc<Runtime>) {
 
 #[cfg(test)]
 mod gui_tests;
+#[cfg(test)]
+mod property_tests;
+#[cfg(test)]
+mod snapshot_tests;

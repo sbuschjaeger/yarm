@@ -35,6 +35,7 @@ pub enum Update {
     TimelineStart(u64, bool),
     TimelineError(u64, String),
     Status(String),
+    Log(yarm::verify::LogLevel, String),
 }
 
 pub async fn attach_notifications(client: Client, output: Sender<Update>) {
@@ -105,6 +106,12 @@ fn activity_times(
 pub async fn synchronize(client: Client, mut output: Sender<Update>) {
     client.send_queue().set_enabled(true).await;
     let account = client.user_id().unwrap().to_string();
+    let _ = output
+        .send(Update::Log(
+            yarm::verify::LogLevel::Info,
+            format!("{account}: starting synchronization"),
+        ))
+        .await;
     let mut signatures = std::collections::BTreeMap::new();
     let signature = |r: &Room| {
         (
@@ -132,6 +139,12 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
             .await
         {
             Ok(service) => {
+                let _ = output
+                    .send(Update::Log(
+                        yarm::verify::LogLevel::Info,
+                        format!("{account}: using sliding sync"),
+                    ))
+                    .await;
                 let _ = output
                     .send(Update::Sliding(
                         account.clone(),
@@ -240,12 +253,22 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
                             use matrix_sdk_ui::sync_service::State;
                             match state {
                                 Some(State::Error(error)) => {
-                                    if online.replace(false) != Some(false) {
-                                        let _ = output.send(Update::Connectivity(account.clone(), false)).await;
-                                        let _ = output.send(Update::Status(format!("{account}: {error}"))).await;
-                                    }
                                     if started.elapsed() >= Duration::from_secs(60) {
                                         retry = Duration::from_secs(3);
+                                    }
+                                    let detail = yarm::verify::format_error_chain(&error);
+                                    let _ = output
+                                        .send(Update::Log(
+                                            yarm::verify::LogLevel::Error,
+                                            format!(
+                                                "{account}: sync error ({detail}); retrying in {}s",
+                                                retry.as_secs()
+                                            ),
+                                        ))
+                                        .await;
+                                    if online.replace(false) != Some(false) {
+                                        let _ = output.send(Update::Connectivity(account.clone(), false)).await;
+                                        let _ = output.send(Update::Status(format!("{account}: {detail}"))).await;
                                     }
                                     tokio::time::sleep(retry).await;
                                     retry = (retry * 2).min(Duration::from_secs(60));
@@ -281,6 +304,12 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
             }
         }
     }
+    let _ = output
+        .send(Update::Log(
+            yarm::verify::LogLevel::Info,
+            format!("{account}: using conventional sync"),
+        ))
+        .await;
     let batches = client.sync_stream(SyncSettings::default()).await;
     futures_util::pin_mut!(batches);
     let mut initialized = false;
@@ -339,13 +368,20 @@ pub async fn synchronize(client: Client, mut output: Sender<Update>) {
                 }
             }
             Err(error) => {
+                let detail = yarm::verify::format_error_chain(&error);
+                let _ = output
+                    .send(Update::Log(
+                        yarm::verify::LogLevel::Error,
+                        format!("{account}: sync error ({detail}); retrying in 5s"),
+                    ))
+                    .await;
                 if online.replace(false) != Some(false) {
                     let _ = output
                         .send(Update::Connectivity(account.clone(), false))
                         .await;
                 }
                 if output
-                    .send(Update::Status(format!("{account}: {error}")))
+                    .send(Update::Status(format!("{account}: {detail}")))
                     .await
                     .is_err()
                 {
@@ -454,21 +490,12 @@ pub enum History {
     Recent,
 }
 
-const MIN_INITIAL_MESSAGES: usize = 10;
+pub(crate) use yarm::verify::needs_recent_history;
+#[cfg(test)]
+use yarm::verify::{MAX_INITIAL_HISTORY_PAGES, MIN_INITIAL_MESSAGES};
 const INITIAL_BACKFILL_BATCH: u16 = 30;
-const MAX_INITIAL_HISTORY_PAGES: usize = 8;
 const MANUAL_OLDER_TARGET_EVENTS: usize = 15;
 const MANUAL_OLDER_MAX_PAGES: usize = 5;
-
-pub(crate) fn needs_recent_history(
-    visible_messages: usize,
-    oldest_ts_ms: Option<u64>,
-    cutoff_ms: u64,
-    pages_fetched: usize,
-) -> bool {
-    pages_fetched < MAX_INITIAL_HISTORY_PAGES
-        && (visible_messages < MIN_INITIAL_MESSAGES || oldest_ts_ms.is_none_or(|ts| ts > cutoff_ms))
-}
 
 pub async fn paginate_older(timeline: &Timeline) -> Result<bool, matrix_sdk_ui::timeline::Error> {
     let (mut items, stream) = timeline.subscribe().await;

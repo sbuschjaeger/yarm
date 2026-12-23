@@ -212,6 +212,51 @@ pub fn render_body(event: &EventTimelineItem, continuation: bool) -> String {
     body
 }
 
+pub fn render_blocks(
+    event: &EventTimelineItem,
+    continuation: bool,
+) -> Vec<crate::formatting::Block> {
+    use matrix_sdk::ruma::events::room::message::MessageType;
+    let formatted = event
+        .content()
+        .as_message()
+        .and_then(|m| match m.msgtype() {
+            MessageType::Text(t) => t.formatted.as_ref(),
+            MessageType::Notice(t) => t.formatted.as_ref(),
+            MessageType::Emote(t) => t.formatted.as_ref(),
+            _ => None,
+        })
+        .filter(|f| f.body.len() < 65536);
+    let Some(f) = formatted else {
+        return vec![crate::formatting::Block::Text(render_body(
+            event,
+            continuation,
+        ))];
+    };
+    let mut blocks = crate::formatting::blocks(&f.body);
+    if !blocks
+        .iter()
+        .any(|b| matches!(b, crate::formatting::Block::Code(_)))
+    {
+        return vec![crate::formatting::Block::Text(render_body(
+            event,
+            continuation,
+        ))];
+    }
+    if continuation {
+        let suffix = event_meta_suffix(event);
+        if !suffix.is_empty() {
+            let meta = format!("<span alpha=\"60%\"><small>{suffix}</small></span>");
+            if let Some(crate::formatting::Block::Text(last)) = blocks.last_mut() {
+                last.push_str(&meta);
+            } else {
+                blocks.push(crate::formatting::Block::Text(meta));
+            }
+        }
+    }
+    blocks
+}
+
 #[derive(Clone)]
 struct MessageTarget {
     id: TimelineEventItemId,
@@ -613,13 +658,18 @@ pub(super) fn install(
                             let result: Result<(), crate::backend::Failure> = async {
                                 if let Some((src, _)) = crate::actions::attachment(&event) {
                                     if op == "image" {
-                                        return crate::timeline_view::view_image(
-                                            room,
+                                        let name = event.content().as_message().map_or_else(
+                                            || "Image".to_owned(),
+                                            |m| m.body().to_owned(),
+                                        );
+                                        crate::timeline_view::view_image(
+                                            &room,
                                             src,
-                                            runtime,
+                                            &name,
+                                            &runtime,
                                             window.upcast_ref(),
-                                        )
-                                        .await;
+                                        );
+                                        return Ok(());
                                     }
                                     if op == "download" {
                                         return save_file(

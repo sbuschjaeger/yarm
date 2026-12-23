@@ -51,9 +51,98 @@ fn wait(mut ready: impl FnMut() -> bool) -> Result<(), backend::Failure> {
     }
     Ok(())
 }
+fn run_ui_layout_snapshot(out_dir: std::ffi::OsString) -> Result<(), backend::Failure> {
+    let out = std::path::PathBuf::from(out_dir);
+    std::fs::create_dir_all(&out)?;
+    adw::init()?;
+    let runtime = Arc::new(Runtime::new()?);
+    let app = gtk::Application::builder()
+        .application_id("org.example.MatrixNativeDev.UiSnapshot")
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gtk::gio::Cancellable::NONE)?;
+    build(&app, runtime);
+    let win = app
+        .windows()
+        .into_iter()
+        .next()
+        .ok_or("Main window not created")?;
+    win.set_default_size(960, 640);
+    win.present();
+    let get = |name: &str| {
+        widget(win.upcast_ref(), name)
+            .or_else(|| {
+                gtk::Window::list_toplevels()
+                    .iter()
+                    .find_map(|w| widget(w, name))
+            })
+            .unwrap_or_else(|| panic!("Missing GTK control {name}"))
+    };
+    wait(|| win.width() >= 900 && win.height() >= 600 && get("room-navigation").is_mapped())?;
+    let snapshot_window = |target: &gtk::Window, file: &str| -> Result<(), backend::Failure> {
+        let settle = Instant::now();
+        wait(|| settle.elapsed() >= Duration::from_millis(250))?;
+        let paintable = gtk::WidgetPaintable::new(Some(target));
+        let mut node = None;
+        wait(|| {
+            let snap = gtk::Snapshot::new();
+            paintable.snapshot(&snap, target.width() as f64, target.height() as f64);
+            node = snap.to_node();
+            node.is_some()
+        })?;
+        target
+            .renderer()
+            .ok_or("Window renderer unavailable")?
+            .render_texture(node.unwrap(), None)
+            .save_to_png(out.join(file))?;
+        Ok(())
+    };
+    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceLight);
+    snapshot_window(&win, "welcome-light.png")?;
+    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+    snapshot_window(&win, "welcome-dark.png")?;
+    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceLight);
+    win.set_default_size(520, 640);
+    wait(|| win.width() <= 540 && get("room-navigation").is_mapped())?;
+    snapshot_window(&win, "welcome-narrow.png")?;
+
+    gtk::prelude::WidgetExt::activate_action(&win, "win.preferences", None)?;
+    wait(|| {
+        get("sign-in").is_mapped()
+            && get("sso-sign-in").is_mapped()
+            && get("homeserver").is_mapped()
+    })?;
+    let prefs = get("sign-in")
+        .root()
+        .and_downcast::<gtk::Window>()
+        .ok_or("Preferences window unavailable")?;
+    prefs.set_default_size(640, 620);
+    wait(|| prefs.width() >= 600 && prefs.height() >= 580)?;
+    snapshot_window(&prefs, "preferences-accounts.png")?;
+    prefs.close();
+
+    gtk::prelude::WidgetExt::activate_action(&win, "win.logs", None)?;
+    wait(|| {
+        get("logs-view").is_mapped()
+            && get("logs-copy").is_mapped()
+            && get("logs-clear").is_mapped()
+    })?;
+    let logs = get("logs-view")
+        .root()
+        .and_downcast::<gtk::Window>()
+        .ok_or("Logs window unavailable")?;
+    logs.close();
+
+    win.close();
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires tests/local_synapse.py and a graphical session"]
 fn native_send_and_history() -> Result<(), backend::Failure> {
+    if let Some(dir) = env::var_os("YARM_UI_ARTIFACTS_DIR") {
+        return run_ui_layout_snapshot(dir);
+    }
     gtk::init()?;
     let code = formatting::markup(
         "<pre><code class='language-rust'>fn main() { /* &lt;x&gt; */ }</code></pre>",
@@ -470,7 +559,7 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
         .unwrap();
     let launcher = glib::user_config_dir().join("autostart/org.example.MatrixNativeDev.desktop");
     autostart.set_active(true);
-    assert!(std::fs::read_to_string(&launcher)?.contains("Exec=matrix-native-dev"));
+    assert!(std::fs::read_to_string(&launcher)?.contains("Exec=yarm"));
     autostart.set_active(false);
     assert!(!launcher.exists());
     if scale == 1 {
@@ -934,8 +1023,10 @@ fn native_send_and_history() -> Result<(), backend::Failure> {
     let scheme = get("color-scheme").downcast::<gtk::DropDown>().unwrap();
     scheme.set_selected(3);
     assert!(adw::StyleManager::default().is_dark());
-    // GTK 4.12 exposes named palette colors through StyleContext.
-    #[allow(deprecated)]
+    #[allow(
+        deprecated,
+        reason = "GTK 4.12 exposes named palette colors through StyleContext"
+    )]
     let background = win.style_context().lookup_color("window_bg_color");
     assert_eq!(background, Some(gtk::gdk::RGBA::parse("#0c122b").unwrap()));
     gtk::prelude::WidgetExt::activate_action(&win, "win.about", None)?;
